@@ -8,16 +8,91 @@ representation into its own durable execution abstraction.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence, cast
 
 import numpy as np
 from scipy import sparse
 
-from geometric_coder.apply import aggregate_probabilities
+from geometric_coder.apply import ApplyAggregation, aggregate_probabilities
 from geometric_coder.classifiers import score_classifier
 from geometric_coder.geometry.base import Matrix
 
 PredictorKind = Literal["classifier", "committee"]
+AggregationKind = Literal["single", "arithmetic", "estimator"]
+
+_ARITHMETIC_AGGREGATIONS = frozenset(
+    {"mean", "median", "minimum", "maximum", "harmonic_mean", "geometric_mean"}
+)
+
+
+def _resolve_aggregation_kind(
+    aggregation: str | None, kind: AggregationKind | None
+) -> AggregationKind:
+    """Infer only legacy v1 identifiers; explicit kind governs new exports."""
+    name = "single" if aggregation is None else aggregation
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Frozen predictor aggregation must be a nonempty identifier.")
+    if kind is None:
+        if name == "single":
+            kind = "single"
+        elif name in _ARITHMETIC_AGGREGATIONS:
+            kind = "arithmetic"
+        elif name == "logistic_stack":
+            kind = "estimator"
+        else:
+            raise ValueError(f"Unknown aggregation {name!r} without aggregation_kind.")
+    if kind == "single":
+        valid = name == "single"
+    elif kind == "arithmetic":
+        valid = name in _ARITHMETIC_AGGREGATIONS
+    elif kind == "estimator":
+        valid = name != "single" and name not in _ARITHMETIC_AGGREGATIONS
+    else:
+        raise ValueError(f"Unknown aggregation_kind {kind!r}.")
+    if not valid:
+        raise ValueError(f"Aggregation {name!r} contradicts aggregation_kind {kind!r}.")
+    return kind
+
+
+def _positive_class_index(estimator: Any, positive_class: int, *, name: str) -> tuple[int, int]:
+    if not callable(getattr(estimator, "predict_proba", None)):
+        raise ValueError(f"{name} requires a fitted estimator exposing predict_proba.")
+    classes = np.asarray(getattr(estimator, "classes_", None))
+    if classes.ndim != 1 or not 1 <= len(classes) <= 2:
+        raise ValueError(f"{name} requires one-dimensional binary fitted classes_.")
+    positions = np.flatnonzero(classes == positive_class)
+    if positions.size != 1:
+        raise ValueError(f"{name} positive_class {positive_class!r} must occur once in classes_.")
+    return int(positions[0]), len(classes)
+
+
+def _validate_width(estimator: Any, width: int | None, *, name: str) -> None:
+    fitted_width = getattr(estimator, "n_features_in_", None)
+    if width is not None and fitted_width is not None and fitted_width != width:
+        raise ValueError(f"{name} requires {fitted_width} features, but received {width}.")
+
+
+def _validate_probabilities(values: np.ndarray, *, name: str) -> None:
+    if not np.all(np.isfinite(values)):
+        raise ValueError(f"{name} probabilities must be finite.")
+    if np.any((values < 0.0) | (values > 1.0)):
+        raise ValueError(f"{name} probabilities must lie in [0, 1].")
+
+
+def _positive_probability(
+    estimator: Any, matrix: Matrix, positive_class: int, *, name: str
+) -> np.ndarray:
+    index, count = _positive_class_index(estimator, positive_class, name=name)
+    _validate_width(estimator, int(matrix.shape[1]), name=name)
+    values = np.asarray(estimator.predict_proba(matrix), dtype=float)
+    if values.shape != (int(matrix.shape[0]), count):
+        raise ValueError(
+            f"{name} predict_proba must return one row per observation "
+            "and one column per fitted class."
+        )
+    _validate_probabilities(values, name=name)
+    return values[:, index]
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +164,54 @@ class FrozenPredictorExport:
     output_fields: tuple[str, ...]
     stale_at_export: bool
     provenance: Mapping[str, Any]
+    # Append fields to preserve the positional v1 constructor.
+    aggregation_kind: AggregationKind | None = None
+    stacker_positive_class: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.format_version != 1:
+            raise ValueError(f"Unsupported frozen predictor format_version={self.format_version}.")
+        kind = _resolve_aggregation_kind(self.aggregation, self.aggregation_kind)
+        object.__setattr__(self, "aggregation_kind", kind)
+        if self.ref.kind not in ("classifier", "committee"):
+            raise ValueError(f"Unsupported predictor reference kind {self.ref.kind!r}.")
+        if (kind == "single") != (self.ref.kind == "classifier"):
+            raise ValueError("Predictor reference kind contradicts aggregation_kind.")
+        if not self.members or (kind == "single" and len(self.members) != 1):
+            raise ValueError("A single predictor requires exactly one member; committees need members.")
+        if kind == "estimator":
+            if self.stacker is None:
+                raise ValueError("Estimator aggregation requires a fitted stacker.")
+            _positive_class_index(self.stacker, self._stacker_class(), name="Stacker")
+            _validate_width(self.stacker, len(self.members), name="Stacker")
+        elif self.stacker is not None or self.stacker_fit_id is not None:
+            raise ValueError("A non-estimator aggregation cannot contain a stacker asset or fit ID.")
+        if not np.isfinite(self.threshold) or not 0.0 <= self.threshold <= 1.0:
+            raise ValueError("Frozen predictor threshold must lie in [0, 1].")
+        if not self.sources:
+            raise ValueError("Frozen predictor requires at least one source.")
+        if [source.source_index for source in self.sources] != list(range(len(self.sources))):
+            raise ValueError("Frozen predictor sources must have contiguous ordered indices.")
+        if len({source.geometry_id for source in self.sources}) != len(self.sources):
+            raise ValueError("Frozen predictor sources must be unique geometries.")
+        if {member.source_index for member in self.members} != set(range(len(self.sources))):
+            raise ValueError("Frozen predictor member routing must cover its exact source list.")
+        for member in self.members:
+            name = f"Member {member.classifier_name!r}"
+            if kind != "single" and member.score_kind != "probability":
+                raise ValueError(f"{name} requires probability scores for committee aggregation.")
+            if member.score_kind == "probability":
+                _positive_class_index(member.estimator, member.positive_class, name=name)
+            _validate_width(
+                member.estimator, self.sources[member.source_index].n_features, name=name
+            )
+
+    def _stacker_class(self) -> int:
+        return (
+            self.positive_class
+            if self.stacker_positive_class is None
+            else self.stacker_positive_class
+        )
 
     def _validated_inputs(self, inputs: Sequence[Matrix]) -> tuple[Matrix, ...]:
         matrices = tuple(inputs)
@@ -118,90 +241,55 @@ class FrozenPredictorExport:
         return matrices
 
     @staticmethod
-    def _member_outputs(member: FrozenPredictorMember, matrix: Matrix):
-        return score_classifier(
-            estimator=member.estimator,
-            algorithm=str(member.algorithm),
-            hyperparameters=dict(member.hyperparameters),
-            matrix=matrix,
-        )
-
-    @classmethod
-    def _member_primary_score(
-        cls, member: FrozenPredictorMember, matrix: Matrix
-    ) -> np.ndarray:
-        outputs = cls._member_outputs(member, matrix)
-        if outputs.probabilities is not None:
-            return np.asarray(outputs.probabilities, dtype=float)
-        if outputs.decision_scores is not None:
-            values = np.asarray(outputs.decision_scores, dtype=float)
-            if values.ndim != 1:
-                raise ValueError("GeCo predictor member decision scores must be one-dimensional.")
-            return values
-        raise ValueError(
-            f"Classifier {member.classifier_name!r} exposes neither probabilities nor decision scores."
+    def _member_probability(member: FrozenPredictorMember, matrix: Matrix) -> np.ndarray:
+        return _positive_probability(
+            member.estimator, matrix, member.positive_class,
+            name=f"Member {member.classifier_name!r}",
         )
 
     def predict_batch(self, inputs: Sequence[Matrix]) -> PredictorBatchOutput:
         """Apply the frozen predictor to one row-aligned batch of source matrices."""
         matrices = self._validated_inputs(inputs)
-        if not self.members:
-            raise RuntimeError("Frozen predictor contains no fitted members.")
 
-        # The one-member case preserves the fitted classifier's own prediction
-        # semantics, including classifiers that expose labels/decision scores but no
-        # calibrated probabilities.
-        if self.ref.kind == "classifier":
-            if len(self.members) != 1:
-                raise RuntimeError("A classifier export must contain exactly one fitted member.")
+        if self.aggregation_kind == "single":
             member = self.members[0]
-            outputs = self._member_outputs(member, matrices[member.source_index])
-            probabilities = (
-                np.asarray(outputs.probabilities, dtype=float)
-                if outputs.probabilities is not None
-                else None
-            )
-            return PredictorBatchOutput(
-                prediction=np.asarray(outputs.predicted_labels, dtype=int),
-                probability=probabilities,
-            )
-
-        member_scores = [
-            self._member_primary_score(member, matrices[member.source_index])
-            for member in self.members
-        ]
-        if not member_scores:
-            raise RuntimeError("A committee export must contain fitted members.")
-
-        if self.aggregation == "logistic_stack":
-            if self.stacker is None:
-                raise RuntimeError("Learned committee export is missing its fitted stacker.")
-            stack_matrix = np.column_stack(member_scores)
-            stack_outputs = score_classifier(
-                estimator=self.stacker,
-                algorithm="logistic_l2",
-                hyperparameters={"regularization": 1.0, "threshold": self.threshold},
-                matrix=stack_matrix,
-            )
-            if stack_outputs.probabilities is None:
-                raise RuntimeError("Learned committee stacker did not return probabilities.")
-            probabilities = np.asarray(stack_outputs.probabilities, dtype=float)
+            matrix = matrices[member.source_index]
+            if member.score_kind != "probability":
+                # Keep GeCo-local label/margin semantics; do not promote margins
+                # to probabilities or impose a probability threshold on native labels.
+                _validate_width(member.estimator, int(matrix.shape[1]), name="Member")
+                outputs = score_classifier(
+                    estimator=member.estimator,
+                    algorithm=str(member.algorithm),
+                    hyperparameters=dict(member.hyperparameters),
+                    matrix=matrix,
+                )
+                return PredictorBatchOutput(
+                    prediction=np.asarray(outputs.predicted_labels, dtype=int),
+                    probability=outputs.probabilities,
+                )
+            probabilities = self._member_probability(member, matrix)
         else:
-            if self.aggregation is None:
-                raise RuntimeError("Committee export is missing an aggregation rule.")
-            probabilities = aggregate_probabilities(
-                {
-                    f"member_{index}": values
-                    for index, values in enumerate(member_scores)
-                },
-                aggregation=self.aggregation,  # type: ignore[arg-type]
-            )
+            member_scores = [
+                self._member_probability(member, matrices[member.source_index])
+                for member in self.members
+            ]
+            if self.aggregation_kind == "estimator":
+                probabilities = _positive_probability(
+                    self.stacker, np.column_stack(member_scores), self._stacker_class(),
+                    name="Stacker",
+                )
+            elif self.aggregation_kind == "arithmetic":
+                probabilities = aggregate_probabilities(
+                    {f"member_{index}": values for index, values in enumerate(member_scores)},
+                    aggregation=cast(ApplyAggregation, self.aggregation),
+                )
+            else:  # Defensive; construction resolves every permitted structural kind.
+                raise ValueError(f"Unknown aggregation_kind {self.aggregation_kind!r}.")
 
+        _validate_probabilities(probabilities, name="Final")
         predictions = np.where(probabilities >= float(self.threshold), 1, 0).astype(int)
-        return PredictorBatchOutput(
-            prediction=predictions,
-            probability=np.asarray(probabilities, dtype=float),
-        )
+        return PredictorBatchOutput(prediction=predictions, probability=probabilities)
 
     def predict(self, inputs: Sequence[Matrix]) -> np.ndarray:
         """Return canonical fitted predictions for one batch."""
@@ -253,6 +341,10 @@ class FrozenPredictorExport:
                 for member in self.members
             ],
             "aggregation": self.aggregation,
+            "aggregation_kind": self.aggregation_kind,
+            "stacker_positive_class": (
+                int(self._stacker_class()) if self.aggregation_kind == "estimator" else None
+            ),
             "stacker_fit_id": self.stacker_fit_id,
             "positive_class": int(self.positive_class),
             "threshold": float(self.threshold),
