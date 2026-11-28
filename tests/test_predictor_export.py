@@ -129,7 +129,7 @@ def test_classifier_and_committee_names_share_one_project_wide_active_namespace(
             code_id=code_b,
             name="shared predictor name",
             geometry_id=int(classifier_b["geometry_id"]),
-            algorithm=member_algorithm,
+            algorithm="decision_tree",
         )
 
     with pytest.raises(
@@ -255,7 +255,7 @@ def test_fixed_committee_deduplicates_shared_geometry_source(tmp_path: Path, mem
         code_id=code_id,
         name="quality tree",
         geometry_id=geometry_id,
-        algorithm="decision_tree",
+        algorithm=member_algorithm,
     )
     project.train_classifiers(code_id=code_id, classifier_spec_ids=[first_id, second_id])
     committee_id = project.create_classifier_committee(
