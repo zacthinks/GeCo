@@ -2843,6 +2843,9 @@ class GeometricCoder:
             stacker=stacker,
             stacker_fit_id=stacker_fit_id,
             positive_class=1,
+            # Older consumers read the object attribute directly, rather than
+            # resolving an explicit null through the manifest fallback.
+            stacker_positive_class=1 if stacker is not None else None,
             threshold=0.5,
             output_fields=("prediction", "probability"),
             stale_at_export=stale,
