@@ -450,7 +450,7 @@ def test_forest_creation_controls_and_feature_parser(tmp_path):
         option["value"] for option in find(app.layout, "classifier-spec-algorithm").options
     }
     for suffix, value in (
-        ("trees", 100), ("depth", 8), ("leaf", 1), ("features", "sqrt"),
+        ("trees", 100), ("depth", "8"), ("leaf", 1), ("features", "sqrt"),
         ("weight", "balanced"), ("seed", 0), ("threshold", 0.5),
     ):
         assert find(app.layout, "classifier-spec-forest-" + suffix).value == value
@@ -520,3 +520,72 @@ def test_forest_training_cv_reuse_and_reopen(tmp_path, monkeypatch):
     ) is not None
     reopened.create_apply_run(code_id=code, source_kind="classifier", source_id=spec)
     assert calls == []
+
+
+def test_forest_creation_callback_roundtrip_and_validation(tmp_path, monkeypatch):
+    import inspect
+    from types import SimpleNamespace
+    pytest.importorskip("dash")
+    import geometric_coder.ui.app as ui
+
+    project = _project(tmp_path)
+    code = project.create_code("forest quality")
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    app = ui.create_app(project)
+    callback = next(
+        inspect.unwrap(spec["callback"]) for key, spec in app.callback_map.items()
+        if "classifier-spec-modal.style" in key
+    )
+    monkeypatch.setattr(ui, "callback_context", SimpleNamespace(triggered_id="classifier-spec-save"))
+
+    def submit(**overrides):
+        values = dict(open_clicks=0, close_clicks=0, save_clicks=1,
+                      name="forest", geometry_id=geometry, algorithm="random_forest",
+                      feature_scaling="tune", forest_trees=23, forest_depth="",
+                      forest_leaf=3, forest_features="1.0", forest_weight="none",
+                      forest_seed=17, forest_threshold=0.72, code_id=code)
+        values.update(overrides)
+        return callback(**values)
+
+    for field, invalid, message in [
+        ("forest_threshold", None, "threshold"),
+        ("forest_threshold", 1.1, "threshold"),
+        ("forest_threshold", "invalid", "threshold"),
+        ("forest_trees", None, "n_estimators"),
+        ("forest_trees", 0, "n_estimators"),
+        ("forest_trees", 2.5, "n_estimators"),
+        ("forest_depth", "0", "max_depth"),
+        ("forest_depth", "2.5", "max_depth"),
+        ("forest_depth", "invalid", "max_depth"),
+        ("forest_leaf", None, "min_samples_leaf"),
+        ("forest_leaf", 0, "min_samples_leaf"),
+        ("forest_features", None, "feature count"),
+        ("forest_features", "", "feature count"),
+        ("forest_features", "bogus", "feature count"),
+        ("forest_features", "1.5", "max_features"),
+        ("forest_weight", None, "weighting"),
+        ("forest_weight", "bogus", "weighting"),
+        ("forest_seed", None, "random_state"),
+        ("forest_seed", -1, "random_state"),
+        ("geometry_id", None, "geometry"),
+        ("code_id", None, "code"),
+    ]:
+        style, status = submit(**{field: invalid})
+        assert style == {"display": "flex"}, (field, invalid, status)
+        assert message in status, (field, invalid, status)
+        assert project.classifier_specs(code_id=code) == []
+
+    assert submit() == ({"display": "none"}, "")
+    assert submit(name="integer features", forest_features="1", forest_depth="5",
+                  forest_weight="balanced") == ({"display": "none"}, "")
+    reopened = GeometricCoder.open(project.project_dir)
+    rows = {row["name"]: row for row in reopened.classifier_specs(code_id=code)}
+    params = rows["forest"]["hyperparameters"]
+    assert params == dict(n_estimators=23, max_depth=None, min_samples_leaf=3,
+                          max_features=1.0, class_weight=None, random_state=17,
+                          threshold=0.72)
+    assert type(params["max_features"]) is float
+    assert type(rows["integer features"]["hyperparameters"]["max_features"]) is int
+    assert rows["integer features"]["hyperparameters"]["max_depth"] == 5
+    assert rows["integer features"]["hyperparameters"]["class_weight"] == "balanced"
+    assert all(row["algorithm"] == "random_forest" for row in rows.values())
