@@ -30,6 +30,7 @@ from geometric_coder.classifiers import (
     score_classifier,
     tuning_candidates,
 )
+from geometric_coder.configuration import canonical_configuration_json, configurations_equal
 from geometric_coder.external import ExternalDataProvider
 from geometric_coder.runtime_device import current_device, provider_transform
 from geometric_coder.topic_artifacts import ArtifactRows, TopicModelRows, validate_topic_model_rows
@@ -2643,10 +2644,10 @@ class GeometricCoder:
     ) -> bool:
         """Return fit staleness without considering the disposable prediction cache."""
         return bool(
-            fit["training_snapshot"] != snapshot
+            not configurations_equal(fit["training_snapshot"], snapshot)
             or int(fit["geometry_id"]) != int(spec["geometry_id"])
             or str(fit["algorithm"]) != str(spec["algorithm"])
-            or fit["hyperparameters"] != spec["hyperparameters"]
+            or not configurations_equal(fit["hyperparameters"], spec["hyperparameters"])
         )
 
     def export_predictor(
@@ -3516,7 +3517,7 @@ class GeometricCoder:
                 "results": [],
             }
 
-        if selected_parameters != dict(spec["hyperparameters"]):
+        if not configurations_equal(selected_parameters, spec["hyperparameters"]):
             self.update_classifier_spec(
                 int(classifier_spec_id),
                 name=str(spec["name"]),
@@ -3828,10 +3829,7 @@ class GeometricCoder:
                         else (
                             "current"
                             if (
-                                latest["training_snapshot"] == snapshot
-                                and int(latest["geometry_id"]) == int(spec["geometry_id"])
-                                and str(latest["algorithm"]) == str(spec["algorithm"])
-                                and latest["hyperparameters"] == spec["hyperparameters"]
+                                not self._classifier_fit_stale(spec=spec, fit=latest, snapshot=snapshot)
                                 and prediction_complete
                             )
                             else "stale"
@@ -4283,10 +4281,7 @@ class GeometricCoder:
             stale = True
             if fit is not None:
                 stale = (
-                    fit["training_snapshot"] != snapshot
-                    or int(fit["geometry_id"]) != int(spec["geometry_id"])
-                    or str(fit["algorithm"]) != str(spec["algorithm"])
-                    or fit["hyperparameters"] != spec["hyperparameters"]
+                    self._classifier_fit_stale(spec=spec, fit=fit, snapshot=snapshot)
                     or bool(
                         self.database.missing_classifier_prediction_observation_ids(
                             int(fit["classifier_fit_id"])
@@ -4380,10 +4375,7 @@ class GeometricCoder:
             "classifier_name": str(spec["name"]),
             "probabilities": [score_by_unit[unit_id] for unit_id in unit_ids],
             "stale": (
-                fit["training_snapshot"] != snapshot
-                or int(fit["geometry_id"]) != int(spec["geometry_id"])
-                or str(fit["algorithm"]) != str(spec["algorithm"])
-                or fit["hyperparameters"] != spec["hyperparameters"]
+                self._classifier_fit_stale(spec=spec, fit=fit, snapshot=snapshot)
                 or bool(
                     self.database.missing_classifier_prediction_observation_ids(
                         int(fit["classifier_fit_id"])
@@ -4631,20 +4623,19 @@ class GeometricCoder:
                 revision = self.database.recommendation_revision(int(code_id)) if auto_retrain else direct_revision
                 fingerprint = (
                     int(spec["geometry_id"]), str(spec["algorithm"]),
-                    json.dumps(spec["hyperparameters"], sort_keys=True),
+                    canonical_configuration_json(spec["hyperparameters"]),
                 )
                 cache_key = (int(code_id), fit_id, repr(fingerprint))
                 cached = self._recommendation_freshness.get(cache_key)
                 if cached is None or cached[0] != revision:
                     annotations_now = self.database.current_annotations(int(code_id))
                     stale = (
-                        fit["training_snapshot"]
-                        != self._classifier_training_snapshot(
-                            int(code_id), annotations_now, int(spec["geometry_id"])
+                        self._classifier_fit_stale(
+                            spec=spec, fit=fit,
+                            snapshot=self._classifier_training_snapshot(
+                                int(code_id), annotations_now, int(spec["geometry_id"])
+                            ),
                         )
-                        or int(fit["geometry_id"]) != int(spec["geometry_id"])
-                        or str(fit["algorithm"]) != str(spec["algorithm"])
-                        or fit["hyperparameters"] != spec["hyperparameters"]
                     )
                     self._recommendation_freshness[cache_key] = (revision, bool(stale))
                     if len(self._recommendation_freshness) > 128:
@@ -5023,13 +5014,12 @@ class GeometricCoder:
                     if ranked is None:
                         return None
                     stale = (
-                        fit["training_snapshot"]
-                        != self._classifier_training_snapshot(
-                            int(code_id), annotations, int(spec["geometry_id"])
+                        self._classifier_fit_stale(
+                            spec=spec, fit=fit,
+                            snapshot=self._classifier_training_snapshot(
+                                int(code_id), annotations, int(spec["geometry_id"])
+                            ),
                         )
-                        or int(fit["geometry_id"]) != int(spec["geometry_id"])
-                        or str(fit["algorithm"]) != str(spec["algorithm"])
-                        or fit["hyperparameters"] != spec["hyperparameters"]
                         or bool(
                             self.database.missing_classifier_prediction_observation_ids(
                                 int(fit["classifier_fit_id"])
