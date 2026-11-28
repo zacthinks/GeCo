@@ -24,6 +24,7 @@ from geometric_coder.classifiers import (
     classifier_algorithm_label,
     hyperparameter_summary,
 )
+from geometric_coder.committee_stacking import LEARNED_AGGREGATIONS, TRAINABLE_COMMITTEE_AGGREGATIONS
 from geometric_coder.exceptions import ConfigurationError
 from geometric_coder.runtime_device import (
     acceleration_status, bind_device, current_device, device_scope,
@@ -123,7 +124,7 @@ COMMITTEE_AGGREGATION_LABELS: dict[str, str] = {
     "maximum": "Maximum probability",
     "harmonic_mean": "Harmonic mean",
     "geometric_mean": "Geometric mean",
-    "logistic_stack": "Logistic stacking",
+    **{key: choice.label for key, choice in LEARNED_AGGREGATIONS.items()},
 }
 
 
@@ -378,6 +379,7 @@ def _post_saved_develop_judgment_training_request(
             "code_id": int(code_id),
             "classifier_spec_ids": selected_ids,
             "tune": "tune" in set(tune_values or []),
+            **({"committee_id": int(committee_id)} if recommendation_source == "committee" and committee_id is not None else {}),
             **({"annotation_event_id": int(annotation_event_id)}
                if annotation_event_id is not None else {}),
         },
@@ -6572,7 +6574,7 @@ def create_app(
         )
         detail = (
             " · No separate committee training needed"
-            if aggregation != "logistic_stack"
+            if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS
             else " · Learned stacking"
         )
         return (
@@ -6684,7 +6686,7 @@ def create_app(
         if committee_id is None:
             return {"display": "none"}, True
         committee = project.database.get_classifier_committee(int(committee_id))
-        trainable = str(committee["aggregation"]) == "logistic_stack"
+        trainable = str(committee["aggregation"]) in TRAINABLE_COMMITTEE_AGGREGATIONS
         return ({} if trainable else {"display": "none"}), not trainable
 
     @app.callback(
@@ -6694,6 +6696,7 @@ def create_app(
         State("focus-code-dropdown", "value"),
         State("focus-committee-dropdown", "value"),
         State("focus-model-refresh-store", "data"),
+        State("focus-tune-hyperparameters", "value"),
         prevent_initial_call=True,
     )
     def train_selected_committee(
@@ -6701,13 +6704,15 @@ def create_app(
         code_id: int | None,
         committee_id: int | None,
         refresh: int | None,
+        tune_values: list[str] | None,
     ) -> tuple[str, int]:
         del clicks
         if code_id is None or committee_id is None:
             return "Select a code and committee first.", int(refresh or 0)
         try:
             fit = project.train_classifier_committee(
-                code_id=int(code_id), committee_id=int(committee_id)
+                code_id=int(code_id), committee_id=int(committee_id),
+                tune="tune" in set(tune_values or []),
             )
         except (KeyError, ValueError) as error:
             return str(error), int(refresh or 0)
@@ -6874,12 +6879,19 @@ def create_app(
             return "", no_update, no_update, no_update, no_update, no_update
 
         def fit(next_request: dict[str, Any]) -> dict[str, Any]:
-            return project.train_classifiers_after_evidence_change(
+            result = project.train_classifiers_after_evidence_change(
                 code_id=int(next_request["code_id"]),
                 classifier_spec_ids=[int(i) for i in next_request["classifier_spec_ids"]],
                 tune=bool(next_request["tune"]),
                 folds=_read_ui_settings(project.project_dir)["cv_folds"],
             )
+            committee_id = next_request.get("committee_id")
+            if committee_id is not None:
+                result["committee_training"] = project.train_committee_after_evidence_change(
+                    code_id=int(next_request["code_id"]), committee_id=int(committee_id),
+                    tune=bool(next_request["tune"]),
+                )
+            return result
 
         completed = training_inbox.drain(fit)
         if not completed:
@@ -6907,6 +6919,12 @@ def create_app(
                 )
             else:
                 message = f"{saved_label}; selected classifier(s) are current."
+            committee_training = (result or {}).get("committee_training", {})
+            if committee_training.get("status") == "trained":
+                any_trained = True
+                message += " Learned committee updated."
+            elif committee_training.get("status") == "awaiting_evidence":
+                message += " Learned committee awaits sufficient shared evidence."
             awaiting = list((result or {}).get("awaiting_classifier_spec_ids", []))
             if awaiting and str(result["status"]) == "trained":
                 message += (
@@ -7709,7 +7727,7 @@ def create_app(
             member_counts = committee_status["member_counts"]
             members_ready = int(member_counts["not_trained"]) == 0
             aggregation = str(committee["aggregation"])
-            trainable = aggregation == "logistic_stack"
+            trainable = aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS
             committee_ready = (
                 committee_status["latest_fit"] is not None if trainable else members_ready
             )
@@ -9870,10 +9888,10 @@ def _new_committee_modal(*, dcc: Any, html: Any) -> Any:
                             {"label": "Maximum probability (permissive OR)", "value": "maximum"},
                             {"label": "Harmonic mean", "value": "harmonic_mean"},
                             {"label": "Geometric mean", "value": "geometric_mean"},
-                            {
-                                "label": "Logistic stacking (learned weights)",
-                                "value": "logistic_stack",
-                            },
+                            *[
+                                {"label": choice.label, "value": key}
+                                for key, choice in LEARNED_AGGREGATIONS.items()
+                            ],
                         ],
                         value="mean",
                         clearable=False,
