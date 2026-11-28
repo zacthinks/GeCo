@@ -22,6 +22,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 
+from geometric_coder.configuration import configurations_equal
 from geometric_coder.geometry.base import Matrix
 from geometric_coder.preprocessing import FeatureScaleNormalizer
 
@@ -536,8 +537,7 @@ def tuning_candidates(
             )
             # Integer 1 and float 1.0 represent different sklearn semantics.
             if not any(
-                candidate == previous
-                and type(candidate["max_features"]) is type(previous["max_features"])
+                configurations_equal(candidate, previous)
                 for previous in candidates
             ):
                 candidates.append(candidate)
