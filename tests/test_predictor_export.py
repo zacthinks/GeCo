@@ -501,3 +501,117 @@ def test_forest_prediction_extension_and_stale_identity(tmp_path, monkeypatch, g
     # An additional human judgment independently invalidates the new fit.
     reopened.annotate(int(units[6]["observation_id"]), code, "positive")
     assert reopened.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "stale"
+
+
+def test_forest_numeric_type_transitions_preserve_fit_identity(tmp_path, monkeypatch):
+    import geometric_coder.project as module
+    from geometric_coder.configuration import configurations_equal
+
+    project = _project(tmp_path)
+    code = project.create_code("quality")
+    _label_training_examples(project, code)
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    spec = project.create_classifier_spec(
+        code_id=code, name="forest", geometry_id=geometry,
+        algorithm="random_forest", hyperparameters={"n_estimators": 17, "max_features": 1},
+    )
+    committee = project.create_classifier_committee(
+        code_id=code, name="forest mean", classifier_spec_ids=[spec], aggregation="mean",
+    )
+    session = project.create_session("Numeric identity")
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec)
+
+    def recommendation(committee_source=False):
+        return project.focus_recommendation(
+            code_id=code, session_id=session, strategy="likely_positive",
+            active_classifier_spec_id=spec, committee_id=committee if committee_source else None,
+            recommendation_source="committee" if committee_source else "classifier",
+        )
+
+    def assert_current():
+        assert project.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "current"
+        status = project.classifier_committee_status(code_id=code, committee_id=committee)
+        assert status["status"] == "current"
+        assert status["member_counts"]["current"] == 1
+        assert recommendation()["stale_classifiers"] == []
+        assert recommendation(True)["stale_classifiers"] == []
+
+    assert_current()  # Populate recommendation freshness cache before changing the spec.
+    for next_value in (1.0, 1):
+        old_fit_id = int(fit["classifier_fit_id"])
+        old = project.export_predictor(_classifier_ref(project, spec))
+        member = old.members[0]
+        previous = member.hyperparameters["max_features"]
+        assert type(previous) is not type(next_value)
+        assert type(member.estimator.max_features) is type(previous)
+        matrix = project.geometry_matrix(geometry)
+        scores = old.predict_proba([matrix])
+        params = dict(project.database.get_classifier_spec(spec)["hyperparameters"])
+        project.update_classifier_spec(spec, name="forest", hyperparameters={**params, "max_features": next_value})
+        # Same live instance and unchanged evidence revision must invalidate the cached freshness.
+        assert recommendation()["stale_classifiers"] == ["forest"]
+        assert recommendation(True)["stale_classifiers"] == ["forest"]
+        project = GeometricCoder.open(project.project_dir)
+        assert type(project.database.get_classifier_spec(spec)["hyperparameters"]["max_features"]) is type(next_value)
+        assert project.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "stale"
+        status = project.classifier_committee_status(code_id=code, committee_id=committee)
+        assert status["status"] == "stale"
+        assert status["member_counts"]["stale"] == 1
+        assert recommendation()["stale_classifiers"] == ["forest"]
+        assert recommendation(True)["stale_classifiers"] == ["forest"]
+        for ref in (_classifier_ref(project, spec), _committee_ref(project, committee)):
+            with pytest.raises(ValueError, match="stale"):
+                project.export_predictor(ref)
+            retained = project.export_predictor(ref, allow_stale=True)
+            assert retained.stale_at_export
+            assert retained.members[0].classifier_fit_id == old_fit_id
+            assert configurations_equal(retained.members[0].hyperparameters, member.hyperparameters)
+            assert type(retained.members[0].estimator.max_features) is type(previous)
+            np.testing.assert_allclose(retained.predict_proba([matrix]), scores)
+        fit = project.train_classifier(code_id=code, classifier_spec_id=spec)
+        assert int(fit["classifier_fit_id"]) != old_fit_id
+        project = GeometricCoder.open(project.project_dir)
+        new = project.export_predictor(_classifier_ref(project, spec))
+        assert type(new.members[0].estimator.max_features) is type(next_value)
+        assert type(new.members[0].hyperparameters["max_features"]) is type(next_value)
+        # Each tree actually receives one feature or the full feature width.
+        expected_width = 1 if type(next_value) is int else matrix.shape[1]
+        assert all(tree.max_features_ == expected_width for tree in new.members[0].estimator.estimators_)
+        assert_current()
+
+    reordered = dict(reversed(list(project.database.get_classifier_spec(spec)["hyperparameters"].items())))
+    project.update_classifier_spec(spec, name="forest", hyperparameters=reordered)
+    def reject_fit(**kwargs):
+        pytest.fail("Identical normalized configuration must reuse the current fit")
+    monkeypatch.setattr(module, "fit_classifier", reject_fit)
+    assert project.train_classifier(code_id=code, classifier_spec_id=spec)["classifier_fit_id"] == fit["classifier_fit_id"]
+    assert_current()
+
+
+def test_forest_cv_type_only_selection_persists(tmp_path, monkeypatch):
+    import geometric_coder.project as module
+    project = _project(tmp_path)
+    code = project.create_code("quality")
+    _label_training_examples(project, code)
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    spec = project.create_classifier_spec(
+        code_id=code, name="forest", geometry_id=geometry,
+        algorithm="random_forest", hyperparameters={"n_estimators": 7, "max_features": 1},
+    )
+    original = project.train_classifier(code_id=code, classifier_spec_id=spec)
+    # Exercise the actual CV evaluation/selection path with a single forced
+    # candidate; the production candidate plan is not changed by this test.
+    def candidate(algorithm, base, **kwargs):
+        return [{**base, "max_features": 1.0}]
+    monkeypatch.setattr(module, "tuning_candidates", candidate)
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec,
+                                   tune=True, retune_current=True, folds=2)
+    assert fit["training_selection"]["tuned"]
+    assert fit["classifier_fit_id"] != original["classifier_fit_id"]
+    project = GeometricCoder.open(project.project_dir)
+    params = project.database.get_classifier_spec(spec)["hyperparameters"]
+    assert type(params["max_features"]) is float
+    assert type(fit["hyperparameters"]["max_features"]) is float
+    assert project.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "current"
+    assert type(project.export_predictor(_classifier_ref(project, spec)).members[0].estimator.max_features) is float
+    assert project.train_classifier(code_id=code, classifier_spec_id=spec)["classifier_fit_id"] == fit["classifier_fit_id"]
