@@ -5989,7 +5989,7 @@ def create_app(
         algorithm: str | None,
         feature_scaling: str | None,
         forest_trees: int | None,
-        forest_depth: int | None,
+        forest_depth: str | int | None,
         forest_leaf: int | None,
         forest_features: str | None,
         forest_weight: str | None,
@@ -6017,6 +6017,8 @@ def create_app(
                     f"{code['name']} · {geometry['name']} · "
                     f"{classifier_algorithm_label(selected_algorithm)}"
                 )
+            if selected_algorithm == "random_forest" and forest_weight not in {"balanced", "none"}:
+                raise ValueError("Select a forest class weighting option.")
             project.create_classifier_spec(
                 code_id=int(code_id),
                 name=clean_name,
@@ -6025,7 +6027,7 @@ def create_app(
                 hyperparameters=(
                     {
                         "n_estimators": forest_trees,
-                        "max_depth": forest_depth,
+                        "max_depth": _forest_depth_input(forest_depth),
                         "min_samples_leaf": forest_leaf,
                         "max_features": _forest_feature_input(forest_features),
                         "class_weight": None if forest_weight == "none" else forest_weight,
@@ -9685,7 +9687,23 @@ def _forest_feature_input(value: str | None) -> str | int | float | None:
     try:
         return int(value)
     except ValueError:
-        return float(value)
+        try:
+            return float(value)
+        except ValueError as error:
+            raise ValueError("Enter sqrt, log2, all, a feature count, or a fraction.") from error
+
+
+def _forest_depth_input(value: str | int | None) -> int | None:
+    """Distinguish an intentional blank depth from an invalid number."""
+    if value is None or not str(value).strip():
+        return None
+    try:
+        depth = int(str(value))
+    except ValueError as error:
+        raise ValueError("max_depth must be a positive integer or blank (unlimited).") from error
+    if depth < 1:
+        raise ValueError("max_depth must be a positive integer or blank (unlimited).")
+    return depth
 
 
 def _classifier_spec_modal(*, dcc: Any, html: Any, geometries: list[dict[str, Any]]) -> Any:
@@ -9745,7 +9763,7 @@ def _classifier_spec_modal(*, dcc: Any, html: Any, geometries: list[dict[str, An
                         html.Label("Number of trees"),
                         dcc.Input(id="classifier-spec-forest-trees", type="number", min=1, step=1, value=100),
                         html.Label("Maximum depth (blank = unlimited)"),
-                        dcc.Input(id="classifier-spec-forest-depth", type="number", min=1, step=1, value=8),
+                        dcc.Input(id="classifier-spec-forest-depth", type="text", value="8"),
                         html.Label("Minimum samples per leaf"),
                         dcc.Input(id="classifier-spec-forest-leaf", type="number", min=1, step=1, value=1),
                         html.Label("Features per split (sqrt, log2, all, count, or fraction)"),
