@@ -15,18 +15,12 @@ from typing import Any
 
 import pandas as pd
 
-SCHEMA_VERSION = 22
+from geometric_coder.committee_stacking import (
+    COMMITTEE_AGGREGATIONS, FIXED_COMMITTEE_AGGREGATIONS,
+    TRAINABLE_COMMITTEE_AGGREGATIONS, normalize_aggregation_hyperparameters,
+)
 
-FIXED_COMMITTEE_AGGREGATIONS = {
-    "mean",
-    "median",  # retained for existing projects; not emphasized in the UI
-    "minimum",
-    "maximum",
-    "harmonic_mean",
-    "geometric_mean",
-}
-TRAINABLE_COMMITTEE_AGGREGATIONS = {"logistic_stack"}
-COMMITTEE_AGGREGATIONS = FIXED_COMMITTEE_AGGREGATIONS | TRAINABLE_COMMITTEE_AGGREGATIONS
+SCHEMA_VERSION = 22
 
 _SAVED_SEARCH_SQL = (
     """CREATE TABLE semantic_search_results (
@@ -5526,6 +5520,7 @@ class ProjectDatabase:
         name: str,
         classifier_spec_ids: Sequence[int],
         aggregation: str = "mean",
+        aggregation_hyperparameters: Mapping[str, Any] | None = None,
     ) -> int:
         """Create a named classifier committee in the shared active predictor namespace."""
         clean_name = str(name).strip()
@@ -5534,18 +5529,17 @@ class ProjectDatabase:
             raise ValueError("Committee name may not be empty.")
         if not members:
             raise ValueError("A committee requires at least one classifier.")
-        if aggregation not in COMMITTEE_AGGREGATIONS:
-            raise ValueError("Unknown classifier-committee aggregation.")
+        parameters = normalize_aggregation_hyperparameters(aggregation, aggregation_hyperparameters)
         now = utc_now()
         with self.connect() as connection:
             _free_committee_name(connection, int(code_id), clean_name)
             cursor = connection.execute(
                 """
                 INSERT INTO classifier_committees(
-                    code_id, name, aggregation, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?)
+                    code_id, name, aggregation, aggregation_hyperparameters_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (int(code_id), clean_name, aggregation, now, now),
+                (int(code_id), clean_name, aggregation, json.dumps(parameters, sort_keys=True), now, now),
             )
             if cursor.lastrowid is None:
                 raise RuntimeError("SQLite did not return a committee ID.")
@@ -5570,6 +5564,7 @@ class ProjectDatabase:
         name: str,
         classifier_spec_ids: Sequence[int],
         aggregation: str,
+        aggregation_hyperparameters: Mapping[str, Any] | None = None,
     ) -> None:
         """Replace a committee's name, aggregation, and ordered membership."""
         clean_name = str(name).strip()
@@ -5578,17 +5573,20 @@ class ProjectDatabase:
             raise ValueError("Committee name may not be empty.")
         if not members:
             raise ValueError("A committee requires at least one classifier.")
-        if aggregation not in COMMITTEE_AGGREGATIONS:
-            raise ValueError("Unknown classifier-committee aggregation.")
+        parameters = normalize_aggregation_hyperparameters(aggregation, aggregation_hyperparameters)
         with self.connect() as connection:
             current = connection.execute(
-                "SELECT code_id, status FROM classifier_committees WHERE committee_id = ?",
+                "SELECT code_id, status, aggregation, aggregation_hyperparameters_json FROM classifier_committees WHERE committee_id = ?",
                 (int(committee_id),),
             ).fetchone()
             if current is None:
                 raise KeyError(f"Unknown committee_id: {committee_id}")
             if str(current["status"]) != "active":
                 raise ValueError("Deleted committees cannot be edited.")
+            if aggregation_hyperparameters is None and aggregation == current["aggregation"]:
+                parameters = normalize_aggregation_hyperparameters(
+                    aggregation, json.loads(current["aggregation_hyperparameters_json"])
+                )
             _free_committee_name(
                 connection, int(current["code_id"]), clean_name,
                 exclude_committee_id=int(committee_id),
@@ -5596,10 +5594,10 @@ class ProjectDatabase:
             cursor = connection.execute(
                 """
                 UPDATE classifier_committees
-                SET name = ?, aggregation = ?, updated_at = ?
+                SET name = ?, aggregation = ?, aggregation_hyperparameters_json = ?, updated_at = ?
                 WHERE committee_id = ?
                 """,
-                (clean_name, aggregation, utc_now(), int(committee_id)),
+                (clean_name, aggregation, json.dumps(parameters, sort_keys=True), utc_now(), int(committee_id)),
             )
             if cursor.rowcount != 1:
                 raise KeyError(f"Unknown committee_id: {committee_id}")
@@ -8088,6 +8086,7 @@ def _classifier_committee_row(row: sqlite3.Row) -> dict[str, Any]:
         "code_id": int(row["code_id"]),
         "name": str(row["name"]),
         "aggregation": str(row["aggregation"]),
+        "aggregation_hyperparameters": json.loads(str(row["aggregation_hyperparameters_json"])),
         "status": str(row["status"]),
         "created_at": str(row["created_at"]),
         "updated_at": str(row["updated_at"]),
