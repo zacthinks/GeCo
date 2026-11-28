@@ -302,6 +302,9 @@ def test_learned_committee_export_uses_separate_sparse_dense_sources_and_matches
 
     exported = project.export_predictor(_committee_ref(project, committee_id))
     assert exported.aggregation == "logistic_stack"
+    # Legacy consumers use the export attribute directly, not the manifest fallback.
+    assert exported.stacker_positive_class == exported.positive_class == 1
+    assert exported.manifest()["stacker_positive_class"] == 1
     assert exported.stacker is not None
     assert exported.stacker_fit_id == int(committee_fit["committee_fit_id"])
     assert len(exported.sources) == 2
