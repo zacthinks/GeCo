@@ -187,7 +187,16 @@ def test_21_foreign_key_validation_rolls_back(populated, monkeypatch):
     original = db._MIGRATIONS[21]
     def invalid(con):
         original(con)
-        con.execute("UPDATE classifier_committee_members SET classifier_spec_id=-1")
+        # Corrupt just one membership so the composite uniqueness constraint
+        # remains valid and only the final foreign-key check can reject it.
+        cursor = con.execute(
+            "UPDATE classifier_committee_members SET classifier_spec_id=-1 "
+            "WHERE committee_id=(SELECT MIN(committee_id) FROM classifier_committee_members) "
+            "AND member_order=0"
+        )
+        assert cursor.rowcount == 1
+        assert con.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+        assert len(con.execute("PRAGMA foreign_key_check").fetchall()) == 1
     monkeypatch.setitem(db._MIGRATIONS, 21, invalid)
     with pytest.raises(RuntimeError, match="[Ff]oreign key"):
         db.ProjectDatabase(path).ensure_current_schema()
