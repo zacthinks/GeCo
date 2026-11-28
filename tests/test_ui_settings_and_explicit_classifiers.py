@@ -531,12 +531,13 @@ def test_forest_creation_callback_roundtrip_and_validation(tmp_path, monkeypatch
     project = _project(tmp_path)
     code = project.create_code("forest quality")
     geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    import dash
+    monkeypatch.setattr(dash, "callback_context", SimpleNamespace(triggered_id="classifier-spec-save"))
     app = ui.create_app(project)
     callback = next(
         inspect.unwrap(spec["callback"]) for key, spec in app.callback_map.items()
         if "classifier-spec-modal.style" in key
     )
-    monkeypatch.setattr(ui, "callback_context", SimpleNamespace(triggered_id="classifier-spec-save"))
 
     def submit(**overrides):
         values = dict(open_clicks=0, close_clicks=0, save_clicks=1,
