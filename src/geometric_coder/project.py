@@ -22,7 +22,11 @@ from sklearn.metrics import accuracy_score, brier_score_loss, log_loss
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.model_selection import StratifiedKFold
 
-from geometric_coder.committee_stacking import MemberTrainingData, out_of_fold_probabilities
+from geometric_coder.committee_stacking import (
+    LEARNED_AGGREGATIONS, MemberTrainingData, out_of_fold_probabilities,
+    normalize_aggregation_hyperparameters, committee_snapshot_matches,
+    select_aggregation_hyperparameters, estimator_probabilities,
+)
 from geometric_coder.classifiers import (
     effective_hyperparameters,
     fit_classifier,
@@ -2778,7 +2782,7 @@ class GeometricCoder:
             )
             if legacy_stacker:
                 stale_reasons.append("legacy in-sample stacker requires OOF retraining")
-            if expected_snapshot is None or committee_fit["training_snapshot"] != expected_snapshot:
+            if expected_snapshot is None or not committee_snapshot_matches(committee_fit["training_snapshot"], expected_snapshot):
                 stale_reasons.append("learned committee fit no longer matches the current committee/training state")
             for spec, fit in zip(member_specs, member_fits, strict=True):
                 if self._classifier_fit_stale(
@@ -2789,6 +2793,7 @@ class GeometricCoder:
                 self.project_dir, str(committee_fit["artifact_path"])
             )
             stacker_fit_id = int(committee_fit["committee_fit_id"])
+            aggregation = str(committee_fit["aggregation"])
         else:
             member_specs = [
                 self.database.get_classifier_spec(int(member["classifier_spec_id"]))
@@ -2821,11 +2826,9 @@ class GeometricCoder:
         sources, members = self._predictor_source_specs_and_members(
             member_specs=member_specs, member_fits=member_fits
         )
-        if aggregation in FIXED_COMMITTEE_AGGREGATIONS and any(
-            member.score_kind != "probability" for member in members
-        ):
+        if any(member.score_kind != "probability" for member in members):
             raise ValueError(
-                "Fixed committee export requires probability-output member fits; "
+                "Committee export requires probability-output member fits; "
                 "decision-score aggregation is not exported as a probability."
             )
         return FrozenPredictorExport(
@@ -2846,7 +2849,11 @@ class GeometricCoder:
                 "predictor_kind": "committee",
                 "committee_id": int(ref.id),
                 "committee_aggregation": aggregation,
-                "committee_updated_at": str(committee["updated_at"]),
+                "committee_updated_at": (
+                    str(committee_fit["training_snapshot"]["committee_updated_at"])
+                    if stacker_fit_id is not None else str(committee["updated_at"])
+                ),
+                "aggregation_fit": (committee_fit["training_snapshot"].get("aggregation_fit") if stacker_fit_id is not None else None),
                 "member_fit_ids": [int(fit["classifier_fit_id"]) for fit in member_fits],
                 "committee_fit_id": stacker_fit_id,
                 "stacking_scheme": (
@@ -3053,6 +3060,7 @@ class GeometricCoder:
         name: str,
         classifier_spec_ids: Sequence[int],
         aggregation: str = "mean",
+        aggregation_hyperparameters: Mapping[str, Any] | None = None,
     ) -> int:
         """Create a named committee for one code."""
         self.database.get_code(int(code_id))
@@ -3065,6 +3073,7 @@ class GeometricCoder:
             name=name,
             classifier_spec_ids=classifier_spec_ids,
             aggregation=aggregation,
+            aggregation_hyperparameters=aggregation_hyperparameters,
         )
 
     def rename_classifier_committee(self, committee_id: int, *, name: str) -> None:
@@ -3078,6 +3087,7 @@ class GeometricCoder:
         name: str,
         classifier_spec_ids: Sequence[int],
         aggregation: str,
+        aggregation_hyperparameters: Mapping[str, Any] | None = None,
     ) -> None:
         """Replace one committee definition."""
         committee = self.database.get_classifier_committee(int(committee_id))
@@ -3091,6 +3101,7 @@ class GeometricCoder:
             name=name,
             classifier_spec_ids=classifier_spec_ids,
             aggregation=aggregation,
+            aggregation_hyperparameters=aggregation_hyperparameters,
         )
 
     def delete_classifier_committee(self, committee_id: int) -> None:
@@ -3939,6 +3950,9 @@ class GeometricCoder:
             "committee_id": int(committee["committee_id"]),
             "committee_updated_at": str(committee["updated_at"]),
             "aggregation": str(committee["aggregation"]),
+            "aggregation_hyperparameters": normalize_aggregation_hyperparameters(
+                str(committee["aggregation"]), committee.get("aggregation_hyperparameters")
+            ),
             "member_fit_ids": [int(value) for value in member_fit_ids],
             "stacking_scheme": {
                 "method": "stratified_oof",
@@ -3976,7 +3990,8 @@ class GeometricCoder:
         }
 
     def train_classifier_committee(
-        self, *, code_id: int, committee_id: int
+        self, *, code_id: int, committee_id: int, tune: bool = False,
+        retune_current: bool = True,
     ) -> dict[str, Any]:
         """Fit a trainable committee using held-out member probabilities.
 
@@ -4010,7 +4025,9 @@ class GeometricCoder:
         latest = self.database.latest_classifier_committee_fit(
             committee_id=int(committee_id), code_id=int(code_id)
         )
-        if latest is not None and latest["training_snapshot"] == snapshot:
+        choice = LEARNED_AGGREGATIONS[aggregation]
+        explicit_retune = tune and retune_current and bool(choice.tuning_grid)
+        if latest is not None and committee_snapshot_matches(latest["training_snapshot"], snapshot) and not explicit_retune:
             self._extend_classifier_committee_fit_predictions(latest)
             return latest
 
@@ -4097,9 +4114,26 @@ class GeometricCoder:
             [[scores[obs_id] for obs_id in scoring_ids] for scores in member_score_maps]
         )
 
+        requested = snapshot["aggregation_hyperparameters"]
+        # An untuned refresh retains the previous selected configuration when
+        # the requested configuration has not changed.
+        anchor = requested
+        if latest is not None and latest["aggregation"] == aggregation:
+            old_snapshot = latest["training_snapshot"]
+            if normalize_aggregation_hyperparameters(
+                aggregation, old_snapshot.get("aggregation_hyperparameters")
+            ) == requested:
+                anchor = old_snapshot.get("aggregation_fit", {}).get("selected_hyperparameters", requested)
+        selected, diagnostics = select_aggregation_hyperparameters(
+            aggregation, anchor, training_matrix, labels, tune=tune,
+        )
+        snapshot["aggregation_fit"] = {
+            "algorithm": choice.algorithm, "selected_hyperparameters": selected,
+            "selection": diagnostics,
+        }
         fitted = fit_classifier(
-            algorithm="logistic_l2",
-            hyperparameters={"regularization": 1.0},
+            algorithm=choice.algorithm,
+            hyperparameters=selected,
             training_matrix=training_matrix,
             labels=labels,
             scoring_matrix=scoring_matrix,
@@ -4108,12 +4142,12 @@ class GeometricCoder:
             json.dumps(snapshot, sort_keys=True).encode("utf-8")
         ).hexdigest()[:16]
         artifact_path = self.artifacts.save_model(
-            f"committee_code_{code_id}_committee_{committee_id}_{fingerprint}",
+            f"committee_code_{code_id}_committee_{committee_id}_{fingerprint}_{uuid.uuid4().hex}",
             fitted.estimator,
         )
         probabilities = fitted.outputs.probabilities
         if probabilities is None:
-            raise RuntimeError("Logistic committee did not return probabilities.")
+            raise RuntimeError("Learned committee did not return probabilities.")
         predictions = [
             {
                 "observation_id": observation_id,
@@ -4182,15 +4216,7 @@ class GeometricCoder:
         estimator = self.artifacts.load_model(
             self.project_dir, str(fit["artifact_path"])
         )
-        outputs = score_classifier(
-            estimator=estimator,
-            algorithm="logistic_l2",
-            hyperparameters={"regularization": 1.0},
-            matrix=scoring_matrix,
-        )
-        probabilities = outputs.probabilities
-        if probabilities is None:
-            raise RuntimeError("Logistic committee did not return probabilities.")
+        probabilities = estimator_probabilities(estimator, scoring_matrix)
         self.database.append_classifier_committee_predictions(
             committee_fit_id,
             [
@@ -4251,7 +4277,7 @@ class GeometricCoder:
                 status = (
                     "current"
                     if (
-                        latest["training_snapshot"] == snapshot
+                        committee_snapshot_matches(latest["training_snapshot"], snapshot)
                         and prediction_complete
                         and member_counts["stale"] == 0
                         and member_counts["not_trained"] == 0
@@ -4333,7 +4359,7 @@ class GeometricCoder:
                 member_fit_ids=current_member_fit_ids,
             )
             stale = (
-                fit["training_snapshot"] != current_snapshot
+                not committee_snapshot_matches(fit["training_snapshot"], current_snapshot)
                 or any(bool(state["stale"]) for state in member_states)
                 or bool(
                     self.database.missing_classifier_committee_prediction_observation_ids(
@@ -4736,7 +4762,7 @@ class GeometricCoder:
                         )
                     committee_stale = (
                         not members_complete
-                        or learned_fit["training_snapshot"] != latest_snapshot
+                        or not committee_snapshot_matches(learned_fit["training_snapshot"], latest_snapshot)
                         or any(bool(state["stale"]) for state in member_states)
                     )
                     # Learned aggregate predictions belong to the original
@@ -4935,7 +4961,8 @@ class GeometricCoder:
             committee_aggregation = str(committee["aggregation"])
             if auto_retrain and committee_aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS:
                 self.train_classifier_committee(
-                    code_id=int(code_id), committee_id=int(committee_id)
+                    code_id=int(code_id), committee_id=int(committee_id),
+                    tune=bool(tune_hyperparameters), retune_current=False,
                 )
 
             recommendation_strategy = (
@@ -5461,6 +5488,7 @@ class GeometricCoder:
                 )
                 probabilities = np.asarray(learned["probabilities"], dtype=float)
                 committee_fit_id = int(learned["fit"]["committee_fit_id"])
+                aggregation = str(learned["fit"]["aggregation"])
                 # Apply provenance must identify the *frozen* component fits
                 # that produced this learned committee's scores, not new
                 # component models fitted after the stacker became stale.
