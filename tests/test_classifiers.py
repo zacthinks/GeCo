@@ -227,6 +227,7 @@ def test_random_forest_nonlinear_deterministic_threshold(as_sparse):
     ("max_features", "auto"), ("max_features", True),
     ("class_weight", "uniform"), ("random_state", -1),
     ("random_state", 2**32), ("threshold", 1.1),
+    ("threshold", None), ("threshold", "invalid"),
     ("feature_scaling", "fixed"), ("feature_scaling", "tune"),
 ])
 def test_random_forest_invalid_configuration(field, value):
