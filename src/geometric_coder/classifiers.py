@@ -276,7 +276,10 @@ def normalize_hyperparameters(
     else:
         values.pop("feature_scale_gamma", None)
 
-    threshold = float(values.get("threshold", 0.5))
+    try:
+        threshold = float(values.get("threshold", 0.5))
+    except (TypeError, ValueError) as error:
+        raise ValueError("threshold must be a number in [0, 1]") from error
     if not 0.0 <= threshold <= 1.0:
         raise ValueError("threshold must lie in the closed interval [0, 1]")
     values["threshold"] = threshold
