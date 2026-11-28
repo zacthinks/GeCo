@@ -480,7 +480,7 @@ def test_forest_prediction_extension_and_stale_identity(tmp_path, monkeypatch, g
     assert proposals
     for row in proposals:
         expected = next(item["probability"] for item in extended
-                        if item["observation_id"] == row["observation_id"])
+                        if item["unit_id"] == row["unit_id"])
         assert row["probability"] == pytest.approx(expected)
         assert row["proposed_label"] == ("positive" if expected >= 0.7 else "negative")
 
