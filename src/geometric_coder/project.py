@@ -4186,6 +4186,41 @@ class GeometricCoder:
                 pass
         return self.database.get_classifier_committee_fit(committee_fit_id)
 
+    def train_committee_after_evidence_change(
+        self, *, code_id: int, committee_id: int, tune: bool = False,
+    ) -> dict[str, Any]:
+        """Refresh a selected learned committee after its members were updated.
+
+        A current stacker never rebuilds OOF features or reruns meta-model CV.
+        Scarcity is a normal post-save state, not a failed human judgment.
+        """
+        status = self.classifier_committee_status(code_id=code_id, committee_id=committee_id)
+        committee = status["committee"]
+        if int(committee["code_id"]) != int(code_id) or committee["status"] != "active":
+            raise ValueError("Select an active committee belonging to this code.")
+        if committee["aggregation"] in FIXED_COMMITTEE_AGGREGATIONS:
+            return {"status": "fixed"}
+        if status["status"] == "current":
+            return {"status": "already_current", "committee_fit_id": status["latest_fit"]["committee_fit_id"]}
+        counts = status["member_counts"]
+        if counts["not_trained"] or counts["stale"]:
+            return {"status": "awaiting_evidence"}
+        member_ids = [
+            int(self.database.latest_classifier_fit(
+                code_id=code_id, classifier_spec_id=int(member["classifier_spec_id"])
+            )["classifier_fit_id"])
+            for member in committee["members"]
+        ]
+        snapshot = self._committee_training_snapshot(
+            code_id=code_id, committee=committee, member_fit_ids=member_ids
+        )
+        if snapshot["stacking_scheme"]["folds"] < 2:
+            return {"status": "awaiting_evidence"}
+        fit = self.train_classifier_committee(
+            code_id=code_id, committee_id=committee_id, tune=tune, retune_current=False
+        )
+        return {"status": "trained", "committee_fit_id": fit["committee_fit_id"]}
+
     def _extend_classifier_committee_fit_predictions(
         self, fit: Mapping[str, Any]
     ) -> None:
@@ -4250,6 +4285,7 @@ class GeometricCoder:
             for status in ("current", "stale", "not_trained")
         }
         aggregation = str(committee["aggregation"])
+        normalize_aggregation_hyperparameters(aggregation, committee.get("aggregation_hyperparameters"))
         if aggregation in FIXED_COMMITTEE_AGGREGATIONS:
             latest = None
             if member_counts["not_trained"]:
@@ -4807,6 +4843,8 @@ class GeometricCoder:
                         "score": ranking_score,
                         "probabilities": probabilities,
                         "committee_probability": p,
+                        "committee_fit_id": learned_fit_id,
+                        "committee_aggregation": str(learned_fit["aggregation"]),
                         "classifier_fit_ids": fit_ids_by_name,
                         "stale_classifiers": stale_names,
                         "stale_committee": bool(committee_stale),
@@ -4996,7 +5034,10 @@ class GeometricCoder:
                     name: result["probabilities"]
                     for name, result in results.items()
                 }
-                recommendation_aggregation = committee_aggregation
+                recommendation_aggregation = (
+                    "mean" if committee_aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS
+                    else committee_aggregation
+                )
         else:
             if active_classifier_spec_id is None:
                 raise ValueError("Select an active classifier first.")
