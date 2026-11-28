@@ -420,3 +420,84 @@ def test_rbf_export_retains_calibrated_proba_and_native_margin(tmp_path: Path) -
     margins = exported.members[0].estimator.decision_function(matrix)
     assert np.all(np.isfinite(margins))
     json.dumps(exported.manifest())
+
+
+@pytest.mark.parametrize("geometry_name", ["lexical", "svd"])
+def test_forest_prediction_extension_and_stale_identity(tmp_path, monkeypatch, geometry_name):
+    import geometric_coder.project as module
+
+    project = _project(tmp_path, multi_geometry=True)
+    code = project.create_code("quality")
+    other_code = project.create_code("other")
+    geometry = next(int(row["geometry_id"]) for row in project.geometries(public_only=True)
+                    if row["name"] == geometry_name)
+    _label_training_examples(project, code)
+    spec = project.create_classifier_spec(
+        code_id=code, name="forest", geometry_id=geometry,
+        algorithm="random_forest", hyperparameters={"n_estimators": 17, "threshold": 0.7},
+    )
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec)
+    fit_id = int(fit["classifier_fit_id"])
+    old = project.export_predictor(_classifier_ref(project, spec))
+    original_rows = project.database.classifier_predictions(fit_id)
+    matrix = project.geometry_matrix(geometry)
+    old_probabilities = old.predict_proba([matrix])
+    # A span labeled for another code changes coverage, not this fit's evidence.
+    units = project.units()
+    span, _ = project.annotate_span(
+        [int(units[0]["unit_id"]), int(units[1]["unit_id"])], other_code, "positive"
+    )
+    project.materialize_derived_vectors(geometry, [span])
+    assert project.database.missing_classifier_prediction_observation_ids(fit_id) == [span]
+    calls = []
+    score = module.score_classifier
+    def record_score(**kwargs):
+        calls.append(kwargs["matrix"].shape[0])
+        return score(**kwargs)
+    def reject_fit(**kwargs):
+        pytest.fail("A current forest must not refit to extend predictions")
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "score_classifier", record_score)
+        patch.setattr(module, "fit_classifier", reject_fit)
+        retained = project.train_classifier(code_id=code, classifier_spec_id=spec)
+        assert retained["classifier_fit_id"] == fit_id
+        assert calls == [1]
+        assert project.train_classifier(code_id=code, classifier_spec_id=spec)["classifier_fit_id"] == fit_id
+        assert calls == [1]
+    assert project.database.classifier_predictions_complete(fit_id)
+    extended = project.database.classifier_predictions(fit_id)
+    assert extended[:-1] == original_rows
+    assert extended[-1]["observation_id"] == span
+    vector = project.observation_vector(span, geometry)
+    probability = old.predict_proba([vector])[0]
+    assert extended[-1]["probability"] == pytest.approx(probability)
+    assert extended[-1]["predicted_label"] == ("positive" if probability >= 0.7 else "negative")
+    assert extended[-1]["decision_score"] is None
+    assert extended[-1]["uncertainty"] == pytest.approx(1 - 2 * abs(probability - 0.5))
+
+    run = project.create_apply_run(code_id=code, source_kind="classifier", source_id=spec, threshold=0.7)
+    proposals = project.database.list_apply_proposals(run)
+    assert proposals
+    for row in proposals:
+        expected = next(item["probability"] for item in extended
+                        if item["observation_id"] == row["observation_id"])
+        assert row["probability"] == pytest.approx(expected)
+        assert row["proposed_label"] == ("positive" if expected >= 0.7 else "negative")
+
+    params = dict(project.database.get_classifier_spec(spec)["hyperparameters"])
+    project.update_classifier_spec(spec, name="forest", hyperparameters={**params, "threshold": 0.2})
+    reopened = GeometricCoder.open(project.project_dir)
+    assert reopened.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "stale"
+    with pytest.raises(ValueError, match="stale retained fit"):
+        reopened.export_predictor(_classifier_ref(reopened, spec))
+    frozen = reopened.export_predictor(_classifier_ref(reopened, spec), allow_stale=True)
+    assert frozen.threshold == 0.7
+    assert frozen.provenance["classifier_fit_id"] == fit_id
+    np.testing.assert_allclose(frozen.predict_proba([matrix]), old_probabilities)
+    new_fit = reopened.train_classifier(code_id=code, classifier_spec_id=spec)
+    assert int(new_fit["classifier_fit_id"]) != fit_id
+    assert reopened.export_predictor(_classifier_ref(reopened, spec)).threshold == 0.2
+    assert reopened.database.list_apply_proposals(run) == proposals
+    # An additional human judgment independently invalidates the new fit.
+    reopened.annotate(int(units[6]["observation_id"]), code, "positive")
+    assert reopened.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "stale"
