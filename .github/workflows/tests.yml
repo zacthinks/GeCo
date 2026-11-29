@@ -42,14 +42,16 @@ jobs:
       - name: Browser-level Scale, legacy and unified Analyses regressions
         run: |
           uv run --with playwright python -c "import shutil; import playwright.sync_api; assert any(shutil.which(name) for name in ('google-chrome', 'chromium', 'chromium-browser')), 'Chrome/Chromium is required for browser regression tests'"
-          uv run --with playwright pytest -q -rs tests/test_context_navigation.py tests/test_scale_prediction_browser.py tests/test_analysis_roles_browser.py tests/test_analysis_continuous_browser.py tests/test_analysis_bar_browser.py tests/test_analysis_parent_numeric_browser.py
+          uv run --with playwright pytest -q -rs tests/test_context_navigation.py tests/test_scale_prediction_browser.py tests/test_analysis_roles_browser.py tests/test_analysis_continuous_browser.py tests/test_analysis_bar_browser.py tests/test_analysis_parent_numeric_browser.py tests/test_predictor_browser.py
 
       - name: Upload browser verification screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: scale-prediction-browser-screenshots
-          path: scale-prediction-browser-*.png
+          path: |
+            scale-prediction-browser-*.png
+            predictor-browser-*.png
           if-no-files-found: ignore
 
       - name: Install TeAL in the GeCo test environment
