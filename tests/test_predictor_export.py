@@ -190,13 +190,19 @@ def test_predictor_discovery_rejects_legacy_active_name_collision(tmp_path: Path
     with pytest.raises(ValueError, match="Active predictor names must be unique project-wide"):
         project.predictors()
 
-def test_single_classifier_export_reproduces_retained_predictions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("algorithm", ["logistic_l2", "random_forest"])
+def test_single_classifier_export_reproduces_retained_predictions(tmp_path: Path, algorithm: str) -> None:
     project = _project(tmp_path)
     code_id = project.create_code("quality")
     project.ensure_default_classifier_specs(code_id=code_id)
     _label_training_examples(project, code_id)
     classifier = project.classifier_specs(code_id=code_id)[0]
     classifier_id = int(classifier["classifier_spec_id"])
+    if algorithm == "random_forest":
+        classifier_id = project.create_classifier_spec(
+            code_id=code_id, name="forest", geometry_id=int(classifier["geometry_id"]),
+            algorithm=algorithm, hyperparameters={"n_estimators": 17, "threshold": 0.7},
+        )
     fit = project.train_classifier(code_id=code_id, classifier_spec_id=classifier_id)
 
     exported = project.export_predictor(_classifier_ref(project, classifier_id))
@@ -237,7 +243,8 @@ def test_export_rejects_stale_by_default_and_allows_explicit_freeze(tmp_path: Pa
     assert exported.provenance["classifier_fit_id"] == exported.members[0].classifier_fit_id
 
 
-def test_fixed_committee_deduplicates_shared_geometry_source(tmp_path: Path) -> None:
+@pytest.mark.parametrize("member_algorithm", ["decision_tree", "random_forest"])
+def test_fixed_committee_deduplicates_shared_geometry_source(tmp_path: Path, member_algorithm: str) -> None:
     project = _project(tmp_path)
     code_id = project.create_code("quality")
     project.ensure_default_classifier_specs(code_id=code_id)
@@ -248,7 +255,7 @@ def test_fixed_committee_deduplicates_shared_geometry_source(tmp_path: Path) -> 
         code_id=code_id,
         name="quality tree",
         geometry_id=geometry_id,
-        algorithm="decision_tree",
+        algorithm=member_algorithm,
     )
     project.train_classifiers(code_id=code_id, classifier_spec_ids=[first_id, second_id])
     committee_id = project.create_classifier_committee(
@@ -279,8 +286,9 @@ def test_fixed_committee_deduplicates_shared_geometry_source(tmp_path: Path) -> 
     np.testing.assert_allclose(exported.predict_proba([matrix]), expected)
 
 
+@pytest.mark.parametrize("member_algorithm", ["logistic_l2", "random_forest"])
 def test_learned_committee_export_uses_separate_sparse_dense_sources_and_matches_geco(
-    tmp_path: Path,
+    tmp_path: Path, member_algorithm: str,
 ) -> None:
     project = _project(tmp_path, multi_geometry=True)
     code_id = project.create_code("quality")
@@ -289,6 +297,11 @@ def test_learned_committee_export_uses_separate_sparse_dense_sources_and_matches
     specs = {str(row["geometry_name"]): row for row in project.classifier_specs(code_id=code_id)}
     lexical_id = int(specs["lexical"]["classifier_spec_id"])
     svd_id = int(specs["svd"]["classifier_spec_id"])
+    if member_algorithm == "random_forest":
+        svd_id = project.create_classifier_spec(
+            code_id=code_id, name="dense forest", geometry_id=int(specs["svd"]["geometry_id"]),
+            algorithm=member_algorithm, hyperparameters={"n_estimators": 17},
+        )
     project.train_classifiers(code_id=code_id, classifier_spec_ids=[lexical_id, svd_id])
     committee_id = project.create_classifier_committee(
         code_id=code_id,
@@ -410,3 +423,198 @@ def test_rbf_export_retains_calibrated_proba_and_native_margin(tmp_path: Path) -
     margins = exported.members[0].estimator.decision_function(matrix)
     assert np.all(np.isfinite(margins))
     json.dumps(exported.manifest())
+
+
+@pytest.mark.parametrize("geometry_name", ["lexical", "svd"])
+def test_forest_prediction_extension_and_stale_identity(tmp_path, monkeypatch, geometry_name):
+    import geometric_coder.project as module
+
+    project = _project(tmp_path, multi_geometry=True)
+    code = project.create_code("quality")
+    other_code = project.create_code("other")
+    geometry = next(int(row["geometry_id"]) for row in project.geometries(public_only=True)
+                    if row["name"] == geometry_name)
+    _label_training_examples(project, code)
+    spec = project.create_classifier_spec(
+        code_id=code, name="forest", geometry_id=geometry,
+        algorithm="random_forest", hyperparameters={"n_estimators": 17, "threshold": 0.7},
+    )
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec)
+    fit_id = int(fit["classifier_fit_id"])
+    old = project.export_predictor(_classifier_ref(project, spec))
+    original_rows = project.database.classifier_predictions(fit_id)
+    matrix = project.geometry_matrix(geometry)
+    old_probabilities = old.predict_proba([matrix])
+    # A span labeled for another code changes coverage, not this fit's evidence.
+    units = project.units()
+    span, _ = project.annotate_span(
+        [int(units[0]["unit_id"]), int(units[1]["unit_id"])], other_code, "positive"
+    )
+    project.materialize_derived_vectors(geometry, [span])
+    assert project.database.missing_classifier_prediction_observation_ids(fit_id) == [span]
+    calls = []
+    score = module.score_classifier
+    def record_score(**kwargs):
+        calls.append(kwargs["matrix"].shape[0])
+        return score(**kwargs)
+    def reject_fit(**kwargs):
+        pytest.fail("A current forest must not refit to extend predictions")
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "score_classifier", record_score)
+        patch.setattr(module, "fit_classifier", reject_fit)
+        retained = project.train_classifier(code_id=code, classifier_spec_id=spec)
+        assert retained["classifier_fit_id"] == fit_id
+        assert calls == [1]
+        assert project.train_classifier(code_id=code, classifier_spec_id=spec)["classifier_fit_id"] == fit_id
+        assert calls == [1]
+    assert project.database.classifier_predictions_complete(fit_id)
+    extended = project.database.classifier_predictions(fit_id)
+    assert extended[:-1] == original_rows
+    assert extended[-1]["observation_id"] == span
+    vector = project.observation_vector(span, geometry)
+    probability = old.predict_proba([vector])[0]
+    assert extended[-1]["probability"] == pytest.approx(probability)
+    assert extended[-1]["predicted_label"] == ("positive" if probability >= 0.7 else "negative")
+    assert extended[-1]["decision_score"] is None
+    assert extended[-1]["uncertainty"] == pytest.approx(1 - 2 * abs(probability - 0.5))
+
+    run = project.create_apply_run(code_id=code, source_kind="classifier", source_id=spec, threshold=0.7)
+    proposals = project.database.list_apply_proposals(run)
+    assert proposals
+    for row in proposals:
+        expected = next(item["probability"] for item in extended
+                        if item["unit_id"] == row["unit_id"])
+        assert row["probability"] == pytest.approx(expected)
+        assert row["proposed_label"] == ("positive" if expected >= 0.7 else "negative")
+
+    params = dict(project.database.get_classifier_spec(spec)["hyperparameters"])
+    project.update_classifier_spec(spec, name="forest", hyperparameters={**params, "threshold": 0.2})
+    reopened = GeometricCoder.open(project.project_dir)
+    assert reopened.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "stale"
+    with pytest.raises(ValueError, match="stale retained fit"):
+        reopened.export_predictor(_classifier_ref(reopened, spec))
+    frozen = reopened.export_predictor(_classifier_ref(reopened, spec), allow_stale=True)
+    assert frozen.threshold == 0.7
+    assert frozen.provenance["classifier_fit_id"] == fit_id
+    np.testing.assert_allclose(frozen.predict_proba([matrix]), old_probabilities)
+    new_fit = reopened.train_classifier(code_id=code, classifier_spec_id=spec)
+    assert int(new_fit["classifier_fit_id"]) != fit_id
+    assert reopened.export_predictor(_classifier_ref(reopened, spec)).threshold == 0.2
+    assert reopened.database.list_apply_proposals(run) == proposals
+    # An additional human judgment independently invalidates the new fit.
+    reopened.annotate(int(units[6]["observation_id"]), code, "positive")
+    assert reopened.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "stale"
+
+
+def test_forest_numeric_type_transitions_preserve_fit_identity(tmp_path, monkeypatch):
+    import geometric_coder.project as module
+    from geometric_coder.configuration import configurations_equal
+
+    project = _project(tmp_path)
+    code = project.create_code("quality")
+    _label_training_examples(project, code)
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    spec = project.create_classifier_spec(
+        code_id=code, name="forest", geometry_id=geometry,
+        algorithm="random_forest", hyperparameters={"n_estimators": 17, "max_features": 1},
+    )
+    committee = project.create_classifier_committee(
+        code_id=code, name="forest mean", classifier_spec_ids=[spec], aggregation="mean",
+    )
+    session = project.create_session("Numeric identity")
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec)
+
+    def recommendation(committee_source=False):
+        return project.focus_recommendation(
+            code_id=code, session_id=session, strategy="likely_positive",
+            active_classifier_spec_id=spec, committee_id=committee if committee_source else None,
+            recommendation_source="committee" if committee_source else "classifier",
+        )
+
+    def assert_current():
+        assert project.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "current"
+        status = project.classifier_committee_status(code_id=code, committee_id=committee)
+        assert status["status"] == "current"
+        assert status["member_counts"]["current"] == 1
+        assert recommendation()["stale_classifiers"] == []
+        assert recommendation(True)["stale_classifiers"] == []
+
+    assert_current()  # Populate recommendation freshness cache before changing the spec.
+    for next_value in (1.0, 1):
+        old_fit_id = int(fit["classifier_fit_id"])
+        old = project.export_predictor(_classifier_ref(project, spec))
+        member = old.members[0]
+        previous = member.hyperparameters["max_features"]
+        assert type(previous) is not type(next_value)
+        assert type(member.estimator.max_features) is type(previous)
+        matrix = project.geometry_matrix(geometry)
+        scores = old.predict_proba([matrix])
+        params = dict(project.database.get_classifier_spec(spec)["hyperparameters"])
+        project.update_classifier_spec(spec, name="forest", hyperparameters={**params, "max_features": next_value})
+        # Same live instance and unchanged evidence revision must invalidate the cached freshness.
+        assert recommendation()["stale_classifiers"] == ["forest"]
+        assert recommendation(True)["stale_classifiers"] == ["forest"]
+        project = GeometricCoder.open(project.project_dir)
+        assert type(project.database.get_classifier_spec(spec)["hyperparameters"]["max_features"]) is type(next_value)
+        assert project.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "stale"
+        status = project.classifier_committee_status(code_id=code, committee_id=committee)
+        assert status["status"] == "stale"
+        assert status["member_counts"]["stale"] == 1
+        assert recommendation()["stale_classifiers"] == ["forest"]
+        assert recommendation(True)["stale_classifiers"] == ["forest"]
+        for ref in (_classifier_ref(project, spec), _committee_ref(project, committee)):
+            with pytest.raises(ValueError, match="stale"):
+                project.export_predictor(ref)
+            retained = project.export_predictor(ref, allow_stale=True)
+            assert retained.stale_at_export
+            assert retained.members[0].classifier_fit_id == old_fit_id
+            assert configurations_equal(retained.members[0].hyperparameters, member.hyperparameters)
+            assert type(retained.members[0].estimator.max_features) is type(previous)
+            np.testing.assert_allclose(retained.predict_proba([matrix]), scores)
+        fit = project.train_classifier(code_id=code, classifier_spec_id=spec)
+        assert int(fit["classifier_fit_id"]) != old_fit_id
+        project = GeometricCoder.open(project.project_dir)
+        new = project.export_predictor(_classifier_ref(project, spec))
+        assert type(new.members[0].estimator.max_features) is type(next_value)
+        assert type(new.members[0].hyperparameters["max_features"]) is type(next_value)
+        # Each tree actually receives one feature or the full feature width.
+        expected_width = 1 if type(next_value) is int else matrix.shape[1]
+        assert all(tree.max_features_ == expected_width for tree in new.members[0].estimator.estimators_)
+        assert_current()
+
+    reordered = dict(reversed(list(project.database.get_classifier_spec(spec)["hyperparameters"].items())))
+    project.update_classifier_spec(spec, name="forest", hyperparameters=reordered)
+    def reject_fit(**kwargs):
+        pytest.fail("Identical normalized configuration must reuse the current fit")
+    monkeypatch.setattr(module, "fit_classifier", reject_fit)
+    assert project.train_classifier(code_id=code, classifier_spec_id=spec)["classifier_fit_id"] == fit["classifier_fit_id"]
+    assert_current()
+
+
+def test_forest_cv_type_only_selection_persists(tmp_path, monkeypatch):
+    import geometric_coder.project as module
+    project = _project(tmp_path)
+    code = project.create_code("quality")
+    _label_training_examples(project, code)
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    spec = project.create_classifier_spec(
+        code_id=code, name="forest", geometry_id=geometry,
+        algorithm="random_forest", hyperparameters={"n_estimators": 7, "max_features": 1},
+    )
+    original = project.train_classifier(code_id=code, classifier_spec_id=spec)
+    # Exercise the actual CV evaluation/selection path with a single forced
+    # candidate; the production candidate plan is not changed by this test.
+    def candidate(algorithm, base, **kwargs):
+        return [{**base, "max_features": 1.0}]
+    monkeypatch.setattr(module, "tuning_candidates", candidate)
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec,
+                                   tune=True, retune_current=True, folds=2)
+    assert fit["training_selection"]["tuned"]
+    assert fit["classifier_fit_id"] != original["classifier_fit_id"]
+    project = GeometricCoder.open(project.project_dir)
+    params = project.database.get_classifier_spec(spec)["hyperparameters"]
+    assert type(params["max_features"]) is float
+    assert type(fit["hyperparameters"]["max_features"]) is float
+    assert project.classifier_status(code_id=code, classifier_spec_ids=[spec])["classifiers"][0]["status"] == "current"
+    assert type(project.export_predictor(_classifier_ref(project, spec)).members[0].estimator.max_features) is float
+    assert project.train_classifier(code_id=code, classifier_spec_id=spec)["classifier_fit_id"] == fit["classifier_fit_id"]

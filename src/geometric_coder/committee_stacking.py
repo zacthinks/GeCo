@@ -14,6 +14,7 @@ from sklearn.metrics import log_loss
 from sklearn.model_selection import StratifiedKFold
 
 from geometric_coder.classifiers import fit_classifier, normalize_hyperparameters
+from geometric_coder.configuration import configurations_equal
 from geometric_coder.geometry.base import Matrix
 from geometric_coder.probability import estimator_probabilities as estimator_probabilities
 
@@ -182,7 +183,7 @@ def committee_snapshot_matches(stored: Mapping[str, Any], current: Mapping[str, 
                 aggregation, value.get("aggregation_hyperparameters")
             )
         return value
-    return normalized(stored) == normalized(current)
+    return configurations_equal(normalized(stored), normalized(current))
 
 
 def select_aggregation_hyperparameters(
@@ -200,7 +201,7 @@ def select_aggregation_hyperparameters(
     candidates = [anchor]
     for depth, leaf in choice.tuning_grid:
         candidate = {**anchor, "max_depth": depth, "min_samples_leaf": leaf}
-        if candidate not in candidates:
+        if not any(configurations_equal(candidate, previous) for previous in candidates):
             candidates.append(candidate)
     splits = list(StratifiedKFold(n_splits=folds, shuffle=True, random_state=0).split(matrix, labels))
     results = []

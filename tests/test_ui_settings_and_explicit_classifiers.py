@@ -427,3 +427,166 @@ def test_full_corpus_code_budget_reuses_indexed_rankings(
         source="classifier", source_id=classifier_fit, code_id=code,
         session_id=session, strategy="likely_positive", budget=budget,
     ) == after_label
+
+
+def test_forest_creation_controls_and_feature_parser(tmp_path):
+    import inspect
+    pytest.importorskip("dash")
+    from geometric_coder.ui.app import create_app, _forest_feature_input
+
+    app = create_app(_project(tmp_path))
+
+    def find(component, component_id):
+        if getattr(component, "id", None) == component_id:
+            return component
+        children = getattr(component, "children", None)
+        for child in children if isinstance(children, (list, tuple)) else [children]:
+            if child is not None:
+                match = find(child, component_id)
+                if match is not None:
+                    return match
+
+    assert "random_forest" in {
+        option["value"] for option in find(app.layout, "classifier-spec-algorithm").options
+    }
+    for suffix, value in (
+        ("trees", 100), ("depth", "8"), ("leaf", 1), ("features", "sqrt"),
+        ("weight", "balanced"), ("seed", 0), ("threshold", 0.5),
+    ):
+        assert find(app.layout, "classifier-spec-forest-" + suffix).value == value
+    callback = next(
+        inspect.unwrap(spec["callback"]) for key, spec in app.callback_map.items()
+        if "classifier-spec-forest-options.style" in key
+    )
+    assert callback("random_forest") == ({}, {"display": "none"})
+    assert callback("logistic_l2") == ({"display": "none"}, {})
+    assert _forest_feature_input("all") is None
+    assert type(_forest_feature_input("1")) is int
+    assert type(_forest_feature_input("1.0")) is float
+    with pytest.raises(ValueError):
+        _forest_feature_input("invalid")
+
+
+def test_forest_training_cv_reuse_and_reopen(tmp_path, monkeypatch):
+    import numpy as np
+    import geometric_coder.project as module
+    project = _project(tmp_path)
+    code = project.create_code("forest quality")
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    spec = project.create_classifier_spec(
+        code_id=code, name="forest", geometry_id=geometry,
+        algorithm="random_forest", hyperparameters={"n_estimators": 9, "max_features": 0.5},
+    )
+    units = project.units()
+    for index in (0, 1, 3):
+        project.annotate(int(units[index]["observation_id"]), code,
+                         "positive" if index < 3 else "negative")
+    first = project.train_classifier(code_id=code, classifier_spec_id=spec, tune=True)
+    assert first["training_selection"]["reason"] == "insufficient_cv_data"
+    project.annotate(int(units[4]["observation_id"]), code, "negative")
+    calls = []
+    original = module.fit_classifier
+
+    def record(**kwargs):
+        calls.append((kwargs["training_matrix"].shape[0], kwargs["scoring_matrix"].shape[0]))
+        return original(**kwargs)
+
+    monkeypatch.setattr(module, "fit_classifier", record)
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec, tune=True, folds=2)
+    selection = fit["training_selection"]
+    assert selection["tuned"]
+    assert selection["folds"] == 2
+    assert len(calls) == 2 * len(selection["results"]) + 1
+    assert all(pair == (2, 2) for pair in calls[:-1])
+    assert calls[-1] == (4, len(units))
+    assert selection["results"][0]["hyperparameters"]["max_features"] == 0.5
+    assert all(row["hyperparameters"]["n_estimators"] == 9 for row in selection["results"])
+    calls.clear()
+    reopened = GeometricCoder.open(project.project_dir)
+    retained = reopened.train_classifier(code_id=code, classifier_spec_id=spec)
+    assert retained["classifier_fit_id"] == fit["classifier_fit_id"]
+    assert calls == []
+    exported = reopened.export_classifier("forest")
+    matrix = reopened.geometry_matrix(geometry)
+    np.testing.assert_allclose(exported.predict_proba([matrix]), [
+        row["probability"] for row in reopened.database.classifier_predictions(
+            int(fit["classifier_fit_id"]), atomic_only=True,
+        )
+    ])
+    session = reopened.create_session("Forest")
+    assert reopened.focus_recommendation(
+        code_id=code, session_id=session, strategy="likely_positive",
+        active_classifier_spec_id=spec,
+    ) is not None
+    reopened.create_apply_run(code_id=code, source_kind="classifier", source_id=spec)
+    assert calls == []
+
+
+def test_forest_creation_callback_roundtrip_and_validation(tmp_path, monkeypatch):
+    import inspect
+    from types import SimpleNamespace
+    pytest.importorskip("dash")
+    import geometric_coder.ui.app as ui
+
+    project = _project(tmp_path)
+    code = project.create_code("forest quality")
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    import dash
+    monkeypatch.setattr(dash, "callback_context", SimpleNamespace(triggered_id="classifier-spec-save"))
+    app = ui.create_app(project)
+    callback = next(
+        inspect.unwrap(spec["callback"]) for key, spec in app.callback_map.items()
+        if "classifier-spec-modal.style" in key
+    )
+
+    def submit(**overrides):
+        values = dict(open_clicks=0, close_clicks=0, save_clicks=1,
+                      name="forest", geometry_id=geometry, algorithm="random_forest",
+                      feature_scaling="tune", forest_trees=23, forest_depth="",
+                      forest_leaf=3, forest_features="1.0", forest_weight="none",
+                      forest_seed=17, forest_threshold=0.72, code_id=code)
+        values.update(overrides)
+        return callback(**values)
+
+    for field, invalid, message in [
+        ("forest_threshold", None, "threshold"),
+        ("forest_threshold", 1.1, "threshold"),
+        ("forest_threshold", "invalid", "threshold"),
+        ("forest_trees", None, "n_estimators"),
+        ("forest_trees", 0, "n_estimators"),
+        ("forest_trees", 2.5, "n_estimators"),
+        ("forest_depth", "0", "max_depth"),
+        ("forest_depth", "2.5", "max_depth"),
+        ("forest_depth", "invalid", "max_depth"),
+        ("forest_leaf", None, "min_samples_leaf"),
+        ("forest_leaf", 0, "min_samples_leaf"),
+        ("forest_features", None, "feature count"),
+        ("forest_features", "", "feature count"),
+        ("forest_features", "bogus", "feature count"),
+        ("forest_features", "1.5", "max_features"),
+        ("forest_weight", None, "weighting"),
+        ("forest_weight", "bogus", "weighting"),
+        ("forest_seed", None, "random_state"),
+        ("forest_seed", -1, "random_state"),
+        ("geometry_id", None, "geometry"),
+        ("code_id", None, "code"),
+    ]:
+        style, status = submit(**{field: invalid})
+        assert style == {"display": "flex"}, (field, invalid, status)
+        assert message in status, (field, invalid, status)
+        assert project.classifier_specs(code_id=code) == []
+
+    assert submit() == ({"display": "none"}, "")
+    assert submit(name="integer features", forest_features="1", forest_depth="5",
+                  forest_weight="balanced") == ({"display": "none"}, "")
+    reopened = GeometricCoder.open(project.project_dir)
+    rows = {row["name"]: row for row in reopened.classifier_specs(code_id=code)}
+    params = rows["forest"]["hyperparameters"]
+    assert params == dict(n_estimators=23, max_depth=None, min_samples_leaf=3,
+                          max_features=1.0, class_weight=None, random_state=17,
+                          threshold=0.72)
+    assert type(params["max_features"]) is float
+    assert type(rows["integer features"]["hyperparameters"]["max_features"]) is int
+    assert rows["integer features"]["hyperparameters"]["max_depth"] == 5
+    assert rows["integer features"]["hyperparameters"]["class_weight"] == "balanced"
+    assert all(row["algorithm"] == "random_forest" for row in rows.values())
