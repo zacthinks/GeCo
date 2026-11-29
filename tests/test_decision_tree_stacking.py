@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 
 import numpy as np
@@ -331,18 +332,22 @@ def test_actual_committee_callbacks_create_configure_train_and_tune(tmp_path):
     project, code, specs, _, _, _ = _trained_committee(tmp_path, "mean")
     app = create_app(project)
 
-    def callback(name):
+    def callback(name, output):
+        # Dash also registers clientside callbacks, which have no Python
+        # callback entry. Select only registered server-side functions.
         matches = [
-            entry["callback"].__wrapped__
-            for entry in app.callback_map.values()
-            if entry["callback"].__wrapped__.__name__ == name
+            inspect.unwrap(entry["callback"])
+            for key, entry in app.callback_map.items()
+            if "callback" in entry
+            and output in key
+            and inspect.unwrap(entry["callback"]).__name__ == name
         ]
-        assert len(matches) == 1
+        assert len(matches) == 1, (name, output, matches)
         return matches[0]
 
-    manager = callback("manage_committee_modal")
-    configure = callback("configure_committee_train_button")
-    train = callback("train_selected_committee")
+    manager = callback("manage_committee_modal", "committee-create-modal.style")
+    configure = callback("configure_committee_train_button", "focus-train-committee.disabled")
+    train = callback("train_selected_committee", "focus-committee-train-status.children")
     token = context_value.set(AttributeDict(
         triggered_inputs=[{"prop_id": "committee-save.n_clicks", "value": 1}],
     ))
