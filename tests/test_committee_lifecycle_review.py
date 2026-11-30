@@ -444,3 +444,58 @@ def test_committee_readiness_callbacks_explain_and_exclude_incompatible_members(
     options, selected = apply(invalid_value)
     assert invalid_value not in options
     assert selected != invalid_value and selected in options
+
+@pytest.mark.parametrize("aggregation", LEARNED)
+def test_automatic_training_reports_incompatible_members_not_evidence_scarcity(
+    tmp_path, aggregation,
+):
+    import inspect
+
+    from geometric_coder.ui.app import create_app
+
+    project, code, specs, _, committee, observations = _trained_committee(
+        tmp_path, aggregation
+    )
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    margin = project.create_classifier_spec(
+        code_id=code, name="margin only", geometry_id=geometry,
+        algorithm="linear_svm", hyperparameters={"probability": False},
+    )
+    project.train_classifier(code_id=code, classifier_spec_id=margin)
+    project.update_classifier_committee(
+        committee, name="incompatible learned committee",
+        classifier_spec_ids=[*specs, margin], aggregation=aggregation,
+    )
+    # The fixture already has two examples of each class and current members.
+    assert project.train_committee_after_evidence_change(
+        code_id=code, committee_id=committee
+    ) == {
+        "status": "incompatible_members",
+        "nonprobability_members": ["margin only"],
+    }
+    app = create_app(project)
+    callbacks = [
+        inspect.unwrap(entry["callback"])
+        for key, entry in app.callback_map.items()
+        if "callback" in entry and "focus-auto-training-status.children" in key
+        and inspect.unwrap(entry["callback"]).__name__ == "train_after_develop_judgment"
+    ]
+    assert len(callbacks) == 1
+    callback = callbacks[0]
+    inbox = inspect.getclosurevars(callback).nonlocals["training_inbox"]
+
+    # A new saved judgment triggers real member training; incompatibility
+    # must not hide successful member training or suppress the model refresh.
+    project.annotate(int(observations[2]["observation_id"]), code, "positive")
+    nonce = inbox.enqueue({
+        "code_id": code, "classifier_spec_ids": [*specs, margin],
+        "committee_id": committee, "tune": False, "origin": "develop",
+    })
+    message, refresh, *_ = callback(nonce, 10)
+    assert "trained 3 selected classifier(s)" in message
+    assert "margin only" in message
+    assert "without probability output" in message
+    assert "Train probability-enabled classifiers or use compatible members" in message
+    assert "awaits sufficient shared evidence" not in message
+    assert refresh == 11
+    assert _latest(project, code, committee) is None
