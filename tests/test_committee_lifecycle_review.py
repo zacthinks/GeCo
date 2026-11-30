@@ -337,3 +337,110 @@ def test_probability_committee_rejects_margin_member_even_with_bounded_scores(
     with pytest.raises(ValueError, match="does not define probability"):
         exported.predict_proba([matrix])
     assert project.database.classifier_atomic_score_vectors([margin_id])[margin_id] == scores
+
+
+@pytest.mark.parametrize("aggregation", ["mean", *LEARNED])
+def test_committee_readiness_callbacks_explain_and_exclude_incompatible_members(
+    tmp_path, aggregation,
+):
+    import inspect
+
+    from dash import no_update
+    from geometric_coder.ui.app import create_app
+
+    project, code, specs, _, committee, _ = _trained_committee(tmp_path, aggregation)
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    margin = project.create_classifier_spec(
+        code_id=code, name="margin only", geometry_id=geometry,
+        algorithm="linear_svm", hyperparameters={"probability": False},
+    )
+    project.train_classifier(code_id=code, classifier_spec_id=margin)
+    valid_fixed = project.create_classifier_committee(
+        code_id=code, name="valid fixed", classifier_spec_ids=specs, aggregation="mean",
+    )
+    app = create_app(project)
+
+    def callback(name, output):
+        matches = [
+            inspect.unwrap(entry["callback"])
+            for key, entry in app.callback_map.items()
+            if "callback" in entry and output in key
+            and inspect.unwrap(entry["callback"]).__name__ == name
+        ]
+        assert len(matches) == 1
+        return matches[0]
+
+    status = callback("update_focus_committee_status", "focus-committee-status.children")
+    sources = callback("refresh_apply_sources", "apply-source-dropdown.options")
+    value = f"committee:{committee}"
+    fixed_value = f"committee:{valid_fixed}"
+
+    def focus():
+        return status(code, committee, 0, 0, 0, 0, 0, 0, "focus")
+
+    def apply(selected=value):
+        options, selected = sources(code, 0, 0, 0, 0, 0, "apply", selected)
+        return {option["value"]: option["label"] for option in options}, selected
+
+    assert status(code, committee, 0, 0, 0, 0, 0, 0, "apply") == (
+        no_update, no_update, no_update,
+    )
+    assert sources(code, 0, 0, 0, 0, 0, "focus", value) == (no_update, no_update)
+
+    if aggregation in LEARNED:
+        frozen = _train(project, code, committee)
+    else:
+        frozen = None
+    detail, badge, css = focus()
+    assert badge == "Current"
+    assert "status-current" in css
+    assert "without probability output" not in detail
+    options, selected = apply()
+    assert value in options and selected == value
+    assert fixed_value in options
+
+    # A committee whose current members include a margin-only fit cannot
+    # train a probability aggregation or rank member disagreement.
+    project.update_classifier_committee(
+        committee, name="changed members", classifier_spec_ids=[*specs, margin],
+        aggregation=aggregation,
+    )
+    detail, badge, css = focus()
+    assert "margin only" in detail
+    assert "without probability output" in detail
+    assert "Train probability-enabled classifiers or use compatible members" in detail
+    options, selected = apply()
+    assert fixed_value in options
+    assert f"classifier:{margin}" in options  # Standalone selector unchanged.
+    if frozen is None:
+        assert badge == "Not trained"
+        assert "status-not-trained" in css
+        assert value not in options
+        assert selected != value and selected in options
+    else:
+        # A compatible frozen learned fit must remain selectable even
+        # though the newly configured membership cannot train or disagree.
+        assert badge == "Stale"
+        assert "status-stale" in css
+        assert "retained learned fit remains selectable" in detail
+        assert "training and disagreement require probability-output members" in detail
+        assert value in options and "stale" in options[value]
+        assert selected == value
+        draft = project.apply_run(project.create_apply_run(
+            code_id=code, source_kind="committee", source_id=committee,
+        ))
+        assert draft["committee_fit_id"] == frozen["committee_fit_id"]
+        assert sorted(draft["classifier_fit_ids"]) == sorted(frozen["member_fit_ids"])
+
+    # A newly created learned committee with invalid members has no
+    # usable retained fit, unlike the stale committee above.
+    invalid = project.create_classifier_committee(
+        code_id=code, name="unfitted incompatible", classifier_spec_ids=[margin],
+        aggregation=aggregation,
+    )
+    invalid_value = f"committee:{invalid}"
+    detail, badge, css = status(code, invalid, 0, 0, 0, 0, 0, 0, "focus")
+    assert badge == "Not trained" and "margin only" in detail
+    options, selected = apply(invalid_value)
+    assert invalid_value not in options
+    assert selected != invalid_value and selected in options
