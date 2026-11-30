@@ -4009,17 +4009,24 @@ class GeometricCoder:
         if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS:
             raise ValueError("This committee aggregation does not require training.")
 
+        states, _ = self._committee_member_states(code_id=int(code_id), committee=committee)
         member_fits: list[dict[str, Any]] = []
-        for member in committee["members"]:
-            fit = self.database.latest_classifier_fit(
-                code_id=int(code_id),
-                classifier_spec_id=int(member["classifier_spec_id"]),
-            )
+        for state in states:
+            fit = state["fit"]
             if fit is None:
                 raise ValueError(
-                    f"Train {member['classifier_name']} before training this committee."
+                    f"Train {state['classifier_name']} before training this committee."
+                )
+            if state["scientifically_stale"]:
+                raise ValueError(
+                    f"Refresh stale committee member {state['classifier_name']} "
+                    "before training this committee."
                 )
             member_fits.append(fit)
+        self._require_probability_members(member_fits)
+        # Missing scores alone do not invalidate a fitted scientific procedure.
+        for fit in member_fits:
+            self._extend_classifier_fit_predictions(fit)
 
         member_fit_ids = [int(fit["classifier_fit_id"]) for fit in member_fits]
         snapshot = self._committee_training_snapshot(
@@ -4041,10 +4048,6 @@ class GeometricCoder:
         joint_ids: set[int] | None = None
         label_by_id: dict[int, int] = {}
         for fit in member_fits:
-            if str(fit["score_kind"]) != "probability":
-                raise ValueError(
-                    "Learned committees require probability-output member classifiers."
-                )
             geometry_id = int(fit["geometry_id"])
             labeled = self._geometry_training_labels(
                 int(code_id), annotations, geometry_id
@@ -4206,7 +4209,7 @@ class GeometricCoder:
         if status["status"] == "current":
             return {"status": "already_current", "committee_fit_id": status["latest_fit"]["committee_fit_id"]}
         counts = status["member_counts"]
-        if counts["not_trained"] or counts["stale"]:
+        if status["nonprobability_members"] or counts["not_trained"] or counts["stale"]:
             return {"status": "awaiting_evidence"}
         member_ids = [
             int(self.database.latest_classifier_fit(
@@ -4236,6 +4239,7 @@ class GeometricCoder:
             return
 
         member_fit_ids = [int(value) for value in fit["member_fit_ids"]]
+        self._require_probability_members(self._committee_fitted_members(fit))
         for member_fit_id in member_fit_ids:
             member_fit = self.database.get_classifier_fit(member_fit_id)
             self._extend_classifier_fit_predictions(member_fit)
@@ -4279,19 +4283,23 @@ class GeometricCoder:
     ) -> dict[str, Any]:
         """Report committee training status and member-classifier freshness."""
         committee = self.database.get_classifier_committee(int(committee_id))
-        spec_ids = [int(row["classifier_spec_id"]) for row in committee["members"]]
-        member_rows = self.classifier_status(
-            code_id=int(code_id), classifier_spec_ids=spec_ids
-        )["classifiers"]
+        if int(committee["code_id"]) != int(code_id):
+            raise ValueError("The selected committee belongs to another code.")
+        states, _ = self._committee_member_states(code_id=int(code_id), committee=committee)
         member_counts = {
-            status: sum(row["status"] == status for row in member_rows)
-            for status in ("current", "stale", "not_trained")
+            "current": sum(state["fit"] is not None and not state["stale"] for state in states),
+            "stale": sum(state["fit"] is not None and state["stale"] for state in states),
+            "not_trained": sum(state["fit"] is None for state in states),
         }
+        nonprobability_members = [
+            state["classifier_name"] for state in states
+            if state["fit"] is not None and state["fit"]["score_kind"] != "probability"
+        ]
         aggregation = str(committee["aggregation"])
         normalize_aggregation_hyperparameters(aggregation, committee.get("aggregation_hyperparameters"))
         if aggregation in FIXED_COMMITTEE_AGGREGATIONS:
             latest = None
-            if member_counts["not_trained"]:
+            if member_counts["not_trained"] or nonprobability_members:
                 status = "not_trained"
             elif member_counts["stale"]:
                 status = "stale"
@@ -4303,32 +4311,20 @@ class GeometricCoder:
             )
             if latest is None:
                 status = "not_trained"
-            elif any(row["classifier_fit_id"] is None for row in member_rows):
-                # The previous learned prediction snapshot remains intact.
-                # Missing *new* member fits make the fit stale, not unfitted.
-                status = "stale"
             else:
-                member_fit_ids = [int(row["classifier_fit_id"]) for row in member_rows]
-                snapshot = self._committee_training_snapshot(
-                    code_id=int(code_id), committee=committee, member_fit_ids=member_fit_ids
-                )
-                prediction_complete = not self.database.missing_classifier_committee_prediction_observation_ids(
-                    int(latest["committee_fit_id"])
-                )
-                status = (
-                    "current"
-                    if (
-                        committee_snapshot_matches(latest["training_snapshot"], snapshot)
-                        and prediction_complete
-                        and member_counts["stale"] == 0
-                        and member_counts["not_trained"] == 0
-                    )
-                    else "stale"
-                )
+                status = "stale" if self._learned_committee_fit_stale(
+                    code_id=int(code_id), committee=committee, fit=latest, states=states
+                ) else "current"
+                # A retained probability fit remains usable after changing
+                # membership; an invalid historical fit does not.
+                if any(member["score_kind"] != "probability" for member in
+                       self._committee_fitted_members(latest)):
+                    status = "not_trained"
         return {
             "committee": committee,
             "status": status,
             "member_counts": member_counts,
+            "nonprobability_members": nonprobability_members,
             "latest_fit": latest,
         }
 
@@ -4347,26 +4343,54 @@ class GeometricCoder:
             fit = self.database.latest_classifier_fit(
                 code_id=int(code_id), classifier_spec_id=spec_id
             )
-            stale = True
-            if fit is not None:
-                stale = (
-                    self._classifier_fit_stale(spec=spec, fit=fit, snapshot=snapshot)
-                    or bool(
-                        self.database.missing_classifier_prediction_observation_ids(
-                            int(fit["classifier_fit_id"])
-                        )
-                    )
+            scientifically_stale = fit is None or self._classifier_fit_stale(
+                spec=spec, fit=fit, snapshot=snapshot
+            )
+            stale = scientifically_stale or (
+                fit is not None and not self.database.classifier_predictions_complete(
+                    int(fit["classifier_fit_id"])
                 )
+            )
             states.append(
                 {
                     "member": member,
                     "spec": spec,
                     "fit": fit,
                     "classifier_name": str(spec["name"]),
+                    "scientifically_stale": scientifically_stale,
                     "stale": stale,
                 }
             )
         return states, self._classifier_training_snapshot(int(code_id), annotations)
+
+    @staticmethod
+    def _require_probability_members(fits: Sequence[Mapping[str, Any]]) -> None:
+        """Committee probability operations must never interpret margins as probabilities."""
+        if any(fit["score_kind"] != "probability" for fit in fits):
+            raise ValueError(
+                "Committees require probability-output member fits; "
+                "train probability-enabled classifiers before using this committee."
+            )
+
+    def _committee_fitted_members(self, fit: Mapping[str, Any]) -> list[dict[str, Any]]:
+        return [self.database.get_classifier_fit(int(value)) for value in fit["member_fit_ids"]]
+
+    def _learned_committee_fit_stale(
+        self, *, code_id: int, committee: Mapping[str, Any],
+        fit: Mapping[str, Any], states: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        if any(state["fit"] is None or state["stale"] for state in states):
+            return True
+        fit_ids = [int(state["fit"]["classifier_fit_id"]) for state in states]
+        snapshot = self._committee_training_snapshot(
+            code_id=code_id, committee=committee, member_fit_ids=fit_ids
+        )
+        return (
+            not committee_snapshot_matches(fit["training_snapshot"], snapshot)
+            or bool(self.database.missing_classifier_committee_prediction_observation_ids(
+                int(fit["committee_fit_id"])
+            ))
+        )
 
     def _latest_trainable_committee_scores(
         self, *, code_id: int, committee_id: int
@@ -4384,27 +4408,10 @@ class GeometricCoder:
         member_states, _ = self._committee_member_states(
             code_id=int(code_id), committee=committee
         )
-        current_member_fit_ids = [
-            int(state["fit"]["classifier_fit_id"])
-            for state in member_states
-            if state["fit"] is not None
-        ]
-        stale = len(current_member_fit_ids) != len(member_states)
-        if not stale:
-            current_snapshot = self._committee_training_snapshot(
-                code_id=int(code_id),
-                committee=committee,
-                member_fit_ids=current_member_fit_ids,
-            )
-            stale = (
-                not committee_snapshot_matches(fit["training_snapshot"], current_snapshot)
-                or any(bool(state["stale"]) for state in member_states)
-                or bool(
-                    self.database.missing_classifier_committee_prediction_observation_ids(
-                        int(fit["committee_fit_id"])
-                    )
-                )
-            )
+        self._require_probability_members(self._committee_fitted_members(fit))
+        stale = self._learned_committee_fit_stale(
+            code_id=int(code_id), committee=committee, fit=fit, states=member_states
+        )
 
         by_unit = self.database.classifier_committee_atomic_probabilities(
             int(fit["committee_fit_id"])
@@ -4474,6 +4481,7 @@ class GeometricCoder:
                 + ", ".join(missing)
                 + "."
             )
+        self._require_probability_members([state["fit"] for state in member_states])
         fit_ids = [int(state["fit"]["classifier_fit_id"]) for state in member_states]
         score_lookup = self.database.classifier_atomic_score_vectors(fit_ids)
         unit_ids = [int(unit["unit_id"]) for unit in self.units()]
@@ -4511,6 +4519,7 @@ class GeometricCoder:
         states, _ = self._committee_member_states(code_id=int(code_id), committee=committee)
         if any(state["fit"] is None for state in states):
             raise ValueError("Train selected committee members before preparing rankings.")
+        self._require_probability_members([state["fit"] for state in states])
         fit_ids = [int(state["fit"]["classifier_fit_id"]) for state in states]
         existing = self.database.prepared_committee_ranking(int(committee_id))
         if (existing is not None and existing["aggregation"] == aggregation
@@ -4762,6 +4771,7 @@ class GeometricCoder:
                         raise ValueError(
                             "Train this committee before using its learned aggregation."
                         )
+                    self._require_probability_members(self._committee_fitted_members(learned_fit))
                     learned_fit_id = int(learned_fit["committee_fit_id"])
                     if self.database.has_missing_atomic_classifier_committee_predictions(
                         learned_fit_id
@@ -4789,15 +4799,9 @@ class GeometricCoder:
                     # replacement. Keep its old fit provenance and mark stale;
                     # do not demand new training merely to read frozen results.
                     members_complete = len(selected_fit_ids) == len(member_states)
-                    if members_complete:
-                        latest_snapshot = self._committee_training_snapshot(
-                            code_id=int(code_id), committee=chosen_committee,
-                            member_fit_ids=selected_fit_ids,
-                        )
-                    committee_stale = (
-                        not members_complete
-                        or not committee_snapshot_matches(learned_fit["training_snapshot"], latest_snapshot)
-                        or any(bool(state["stale"]) for state in member_states)
+                    committee_stale = self._learned_committee_fit_stale(
+                        code_id=int(code_id), committee=chosen_committee,
+                        fit=learned_fit, states=member_states,
                     )
                     # Learned aggregate predictions belong to the original
                     # fitted member identities. Never display newer member
@@ -4841,6 +4845,7 @@ class GeometricCoder:
                         "committee_probability": p,
                         "committee_fit_id": learned_fit_id,
                         "committee_aggregation": str(learned_fit["aggregation"]),
+                        "committee_member_fit_ids": fitted_ids,
                         "classifier_fit_ids": fit_ids_by_name,
                         "stale_classifiers": stale_names,
                         "stale_committee": bool(committee_stale),
@@ -4892,6 +4897,8 @@ class GeometricCoder:
                         "score": score,
                         "probabilities": {name: member_probs[fit_id] for name, fit_id in zip(names, fit_ids, strict=True) if fit_id in member_probs},
                         "committee_probability": probability,
+                        "committee_aggregation": str(selected_committee["aggregation"]),
+                        "committee_member_fit_ids": fit_ids,
                         "classifier_fit_ids": dict(zip(names, fit_ids, strict=True)),
                         "stale_classifiers": [str(x["classifier_name"]) for x in states if x["stale"]],
                         "stale_committee": any(bool(x["stale"]) for x in states),
@@ -5188,6 +5195,10 @@ class GeometricCoder:
         committee_probability: float | None = None
         classifier_fit_ids: dict[str, int] = {}
         stale_classifiers: list[str] = []
+        aggregate_fit = None
+        aggregate_member_fit_ids: list[int] = []
+        aggregate_aggregation = None
+        committee_stale = False
 
         if use_committee:
             assert committee is not None and committee_id is not None
@@ -5234,19 +5245,37 @@ class GeometricCoder:
 
             if committee_aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS:
                 if learned is not None:
+                    aggregate_fit = learned["fit"]
                     committee_probability = float(learned["probabilities"][position])
+                    committee_stale = bool(learned["stale"])
                 else:
-                    latest_committee_fit = self.database.latest_classifier_committee_fit(
+                    aggregate_fit = self.database.latest_classifier_committee_fit(
                         committee_id=int(committee_id), code_id=int(code_id)
                     )
-                    if latest_committee_fit is not None:
-                        committee_probability = (
-                            self.database.classifier_committee_probability_for_unit(
-                                int(latest_committee_fit["committee_fit_id"]),
-                                int(recommendation.unit_id),
-                            )
+                    committee_stale = True
+                    if aggregate_fit is not None:
+                        self._require_probability_members(self._committee_fitted_members(aggregate_fit))
+                        member_states, _ = self._committee_member_states(
+                            code_id=int(code_id), committee=committee
                         )
+                        committee_stale = self._learned_committee_fit_stale(
+                            code_id=int(code_id), committee=committee,
+                            fit=aggregate_fit, states=member_states,
+                        )
+                        # Disagreement uses the current member fits. Never
+                        # attach an aggregate from a different generation to
+                        # those displayed scores.
+                        if list(classifier_fit_ids.values()) == aggregate_fit["member_fit_ids"]:
+                            committee_probability = self.database.classifier_committee_probability_for_unit(
+                                int(aggregate_fit["committee_fit_id"]), int(recommendation.unit_id)
+                            )
+                if aggregate_fit is not None:
+                    aggregate_member_fit_ids = list(aggregate_fit["member_fit_ids"])
+                    aggregate_aggregation = str(aggregate_fit["aggregation"])
             elif display_probabilities:
+                committee_stale = bool(stale_classifiers)
+                aggregate_member_fit_ids = list(classifier_fit_ids.values())
+                aggregate_aggregation = committee_aggregation
                 committee_probability = float(
                     aggregate_probabilities(
                         {name: [value] for name, value in display_probabilities.items()},
@@ -5270,11 +5299,11 @@ class GeometricCoder:
             "committee_probability": committee_probability,
             "classifier_fit_ids": classifier_fit_ids,
             "stale_classifiers": stale_classifiers,
-            "stale_committee": (
-                bool(learned.get("stale")) if learned is not None
-                else any(bool(state.get("stale")) for state in member_states)
-                if use_committee else False
-            ),
+            "stale_committee": committee_stale,
+            "committee_fit_id": (int(aggregate_fit["committee_fit_id"])
+                                 if aggregate_fit is not None else None),
+            "committee_aggregation": aggregate_aggregation,
+            "committee_member_fit_ids": aggregate_member_fit_ids,
             "fallback": False,
         }
 
