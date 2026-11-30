@@ -6619,6 +6619,24 @@ def create_app(
             if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS
             else " · Learned stacking"
         )
+        incompatible = result["nonprobability_members"]
+        if incompatible:
+            detail += (
+                " · Members without probability output: "
+                + ", ".join(incompatible)
+                + ". Train probability-enabled classifiers or use compatible members."
+            )
+            if aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS and status == "stale":
+                detail += (
+                    " The retained learned fit remains selectable for aggregate use;"
+                    " training and disagreement require probability-output members."
+                )
+        if (aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS
+                and status == "not_trained" and result["latest_fit"] is not None):
+            detail += (
+                " · Retained learned fit is incompatible with probability aggregation."
+                " Train with probability-output members before using it."
+            )
         return (
             f"{aggregation_label}{detail} · {member_summary}",
             badge,
@@ -7766,19 +7784,11 @@ def create_app(
             committee_status = project.classifier_committee_status(
                 code_id=int(code_id), committee_id=int(committee["committee_id"])
             )
-            member_counts = committee_status["member_counts"]
-            members_ready = int(member_counts["not_trained"]) == 0
-            aggregation = str(committee["aggregation"])
-            trainable = aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS
-            committee_ready = (
-                committee_status["latest_fit"] is not None if trainable else members_ready
-            )
-            if committee_ready:
-                stale = (
-                    committee_status["status"] == "stale"
-                    if trainable
-                    else int(member_counts["stale"]) > 0
-                )
+            # Project readiness distinguishes incompatible probability members
+            # from stale but usable retained learned fits.
+            status = committee_status["status"]
+            if status in {"current", "stale"}:
+                stale = status == "stale"
                 options.append(
                     {
                         "label": (
