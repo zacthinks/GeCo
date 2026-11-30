@@ -4204,7 +4204,12 @@ class GeometricCoder:
         if status["status"] == "current":
             return {"status": "already_current", "committee_fit_id": status["latest_fit"]["committee_fit_id"]}
         counts = status["member_counts"]
-        if status["nonprobability_members"] or counts["not_trained"] or counts["stale"]:
+        if status["nonprobability_members"]:
+            return {
+                "status": "incompatible_members",
+                "nonprobability_members": status["nonprobability_members"],
+            }
+        if counts["not_trained"] or counts["stale"]:
             return {"status": "awaiting_evidence"}
         member_ids = [
             int(self.database.latest_classifier_fit(

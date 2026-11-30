@@ -6983,6 +6983,12 @@ def create_app(
             if committee_training.get("status") == "trained":
                 any_trained = True
                 message += " Learned committee updated."
+            elif committee_training.get("status") == "incompatible_members":
+                message += (
+                    " Learned committee members without probability output: "
+                    + ", ".join(committee_training["nonprobability_members"])
+                    + ". Train probability-enabled classifiers or use compatible members."
+                )
             elif committee_training.get("status") == "awaiting_evidence":
                 message += " Learned committee awaits sufficient shared evidence."
             awaiting = list((result or {}).get("awaiting_classifier_spec_ids", []))
