@@ -193,3 +193,21 @@ def test_browser_tickets_delayed_admission_expiry_and_rejection():
     with pytest.raises(WorkingBusy):
         with controller.operation(unused, registered=True):
             pass
+
+
+def test_registered_terminal_eviction_does_not_allow_late_admission():
+    now = [0.0]
+    controller = WorkingController(clock=lambda: now[0], terminal_ttl=5)
+    key = identity(1)
+    controller.register(key)
+    with controller.operation(key, registered=True):
+        assert controller.status(key)["state"] == "running"
+    now[0] = 6
+    assert controller.status(key) is None
+    with pytest.raises(WorkingBusy):
+        with controller.operation(key, registered=True):
+            pass
+    next_key = identity(2)
+    controller.register(next_key)
+    with controller.operation(next_key, registered=True):
+        pass
