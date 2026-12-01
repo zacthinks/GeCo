@@ -25,23 +25,23 @@ from geometric_coder.ui.text_geometry import (
 # Small curated discovery list; model execution remains TeAL-owned. Use cosine
 # variants for Multi-QA because GeCo's semantic search compares cosine scores.
 SENTENCE_TRANSFORMER_PRESETS = [
-    {"label": "General · All MiniLM L12 (recommended, 384d)",
+    {"label": "General · All MiniLM L12 · 33.4M params · 256 tokens · English · 384d",
      "value": "sentence-transformers/all-MiniLM-L12-v2"},
-    {"label": "General · All MiniLM L6 (fast, 384d)",
+    {"label": "General · All MiniLM L6 · 22.7M params · 256 tokens · English · 384d",
      "value": "sentence-transformers/all-MiniLM-L6-v2"},
-    {"label": "General · All MPNet Base (768d)",
+    {"label": "General · All MPNet Base · ~109M params · 384 tokens · English · 768d",
      "value": "sentence-transformers/all-mpnet-base-v2"},
-    {"label": "General · All DistilRoBERTa (768d)",
+    {"label": "General · All DistilRoBERTa · 82.1M params · 128 tokens · English · 768d",
      "value": "sentence-transformers/all-distilroberta-v1"},
-    {"label": "Search / Q&A · Multi-QA MPNet (768d)",
+    {"label": "Search / Q&A · Multi-QA MPNet · ~109M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/multi-qa-mpnet-base-cos-v1"},
-    {"label": "Search / Q&A · Multi-QA DistilBERT (768d)",
+    {"label": "Search / Q&A · Multi-QA DistilBERT · ~66M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/multi-qa-distilbert-cos-v1"},
-    {"label": "Search / Q&A · Multi-QA MiniLM L6 (384d)",
+    {"label": "Search / Q&A · Multi-QA MiniLM L6 · 22.7M params · 512 tokens · English · 384d",
      "value": "sentence-transformers/multi-qa-MiniLM-L6-cos-v1"},
-    {"label": "Multilingual · MiniLM L12 (384d)",
+    {"label": "Multilingual · MiniLM L12 · ~118M params · 128 tokens · 50 languages · 384d",
      "value": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"},
-    {"label": "Multilingual · MPNet (768d)",
+    {"label": "Multilingual · MPNet · ~278M params · 128 tokens · 50 languages · 768d",
      "value": "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"},
 ]
 DEFAULT_SENTENCE_TRANSFORMER_MODEL = SENTENCE_TRANSFORMER_PRESETS[0]["value"]

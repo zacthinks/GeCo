@@ -281,6 +281,13 @@ def test_sentence_transformer_presets_are_curated_and_use_existing_model_validat
     assert len(SENTENCE_TRANSFORMER_PRESETS) == 9
     models = [option["value"] for option in SENTENCE_TRANSFORMER_PRESETS]
     assert len(set(models)) == len(models)
+    assert all(" params · " in option["label"] and " tokens · " in option["label"]
+               for option in SENTENCE_TRANSFORMER_PRESETS)
+    assert all("recommended" not in option["label"].lower() and "fast" not in option["label"].lower()
+               for option in SENTENCE_TRANSFORMER_PRESETS)
+    assert [option["label"].rsplit(" · ", 1)[-1] for option in SENTENCE_TRANSFORMER_PRESETS] == [
+        "384d", "384d", "768d", "768d", "768d", "768d", "384d", "384d", "768d",
+    ]
     assert DEFAULT_SENTENCE_TRANSFORMER_MODEL == "sentence-transformers/all-MiniLM-L12-v2"
     assert DEFAULT_SENTENCE_TRANSFORMER_MODEL in models
     assert sum("General" in option["label"] for option in SENTENCE_TRANSFORMER_PRESETS) == 4
