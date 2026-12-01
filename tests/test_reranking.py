@@ -52,3 +52,106 @@ def test_failed_scoring_preserves_previous(project, monkeypatch, bad):
     with pytest.raises(ValueError, match="finite relevance score"):
         reranking.evaluate_rerank(project, "q", "org/model", sample_size=1)
     assert cache.find_rerank("q", "org/model")["result_id"] == rid
+
+
+def test_cancel_during_model_load_and_batch_preserves_exact_saved_snapshot(project, monkeypatch):
+    from geometric_coder.ui.working import WorkingController, OperationCancelled
+
+    cache = project.saved_semantic_searches
+    cache.store_rerank(cache.capture_rerank("q", "org/model"), [2], [7.], provenance={})
+    previous = cache.find_rerank("q", "org/model")
+    ctl = WorkingController()
+    monkeypatch.setattr(reranking, "resolve_device", lambda: "cpu")
+
+    class Scorer:
+        def predict(self, pairs, **kwargs):
+            ctl.abort("b" * 32)
+            return np.zeros(len(pairs))
+
+    def cancel_load(*args):
+        ctl.abort("a" * 32)
+        return Scorer(), "a" * 40
+
+    monkeypatch.setattr(reranking, "_load_model", cancel_load)
+    with pytest.raises(OperationCancelled), ctl.operation(
+        "a" * 32, progress=True, cancellable=True,
+    ) as op:
+        reranking.evaluate_rerank(project, "q", "org/model", operation=op)
+    assert ctl.status("a" * 32)["state"] == "canceled"
+    assert cache.find_rerank("q", "org/model") == previous
+    monkeypatch.setattr(reranking, "_load_model", lambda *args: (Scorer(), "a" * 40))
+    with pytest.raises(OperationCancelled), ctl.operation(
+        "b" * 32, progress=True, cancellable=True,
+    ) as op:
+        reranking.evaluate_rerank(project, "q", "org/model", batch_size=1, operation=op)
+    assert ctl.status("b" * 32)["state"] == "canceled"
+    assert cache.find_rerank("q", "org/model") == previous
+
+
+def test_cancel_before_commit_and_commit_wins_with_real_sqlite(project, monkeypatch):
+    from geometric_coder.ui.working import WorkingController, OperationCancelled
+    from geometric_coder.search_results import SavedSemanticSearches
+
+    cache = project.saved_semantic_searches
+    cache.store_rerank(cache.capture_rerank("q", "org/model"), [2], [7.], provenance={})
+    previous = cache.find_rerank("q", "org/model")
+    ctl = WorkingController()
+    monkeypatch.setattr(reranking, "resolve_device", lambda: "cpu")
+
+    class Scorer:
+        def predict(self, pairs, **kwargs):
+            return np.array([float(text) for _, text in pairs])
+
+    monkeypatch.setattr(reranking, "_load_model", lambda *args: (Scorer(), "a" * 40))
+    original = SavedSemanticSearches.store_rerank
+    with pytest.raises(OperationCancelled), ctl.operation(
+        "a" * 32, progress=True, cancellable=True,
+    ) as op:
+        report = op.report
+        def cancel_at_save(stage, *args):
+            report(stage, *args)
+            if stage == "Saving reranking result":
+                ctl.abort("a" * 32)
+        monkeypatch.setattr(op, "report", cancel_at_save)
+        reranking.evaluate_rerank(project, "q", "org/model", operation=op)
+    assert cache.find_rerank("q", "org/model") == previous
+
+    def commit_wins(self, *args, **kwargs):
+        assert ctl.abort("b" * 32)["state"] == "committing"
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SavedSemanticSearches, "store_rerank", commit_wins)
+    with ctl.operation("b" * 32, progress=True, cancellable=True) as op:
+        saved = reranking.evaluate_rerank(project, "q", "org/model", operation=op)
+    assert ctl.status("b" * 32)["state"] == "succeeded"
+    assert saved["result_id"] != previous["result_id"]
+    assert saved["scores"] == [0., 1., 2., 3.]
+    assert cache.find_rerank("q", "org/model") == saved
+
+
+def test_publication_failure_rolls_back_replacement(project, monkeypatch):
+    import sqlite3
+    from geometric_coder.ui.working import WorkingController
+
+    cache = project.saved_semantic_searches
+    cache.store_rerank(cache.capture_rerank("q", "org/model"), [2], [7.], provenance={})
+    previous = cache.find_rerank("q", "org/model")
+    # Force SQLite to reject the replacement after its DELETE statement.
+    with project.database.connect() as con:
+        con.execute("""CREATE TRIGGER reject_rerank BEFORE INSERT ON semantic_search_results
+                       WHEN NEW.method='rerank' BEGIN
+                       SELECT RAISE(ABORT, 'injected publication failure'); END""")
+    ctl = WorkingController()
+    monkeypatch.setattr(reranking, "resolve_device", lambda: "cpu")
+
+    class Scorer:
+        def predict(self, pairs, **kwargs):
+            return np.zeros(len(pairs))
+
+    monkeypatch.setattr(reranking, "_load_model", lambda *args: (Scorer(), "a" * 40))
+    with pytest.raises(sqlite3.IntegrityError, match="injected publication failure"), ctl.operation(
+        "a" * 32, progress=True, cancellable=True,
+    ) as op:
+        reranking.evaluate_rerank(project, "q", "org/model", operation=op)
+    assert ctl.status("a" * 32)["state"] == "failed"
+    assert cache.find_rerank("q", "org/model") == previous
