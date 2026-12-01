@@ -1,0 +1,23 @@
+name: Reranker model smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+      - integration/v0.17.0
+
+jobs:
+  model-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+      - run: uv sync
+      - name: Actual CPU inference for all curated models
+        env:
+          HF_HUB_DISABLE_TELEMETRY: "1"
+        run: uv run pytest -q -s benchmarks/test_reranker_models.py
