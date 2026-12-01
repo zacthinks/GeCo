@@ -1,0 +1,152 @@
+"""Real standard Dash overlay, independent HTTP Abort and actual CPU work."""
+from __future__ import annotations
+
+import hashlib
+import threading
+from time import monotonic
+
+import pandas as pd
+import pytest
+
+
+def test_working_overlay_browser(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    from dash import Input, Output, State, dcc, html
+    from geometric_coder import CountGeometry, GeometricCoder
+    from geometric_coder.runtime_device import current_device
+    from geometric_coder.ui.app import create_app
+    from geometric_coder.ui.server import GeCoServer
+    from geometric_coder.ui.working import OperationCancelled
+
+    project = GeometricCoder.create(
+        project_dir=tmp_path / "working.geco",
+        data=pd.DataFrame({"row_id": [0, 1], "text": ["clear words", "other words"]}),
+        keys=["row_id"], text="text", metadata=[],
+        geometries={"lexical": CountGeometry(lemmatize=False, weighting="tfidf")},
+    )
+    app = create_app(project, device="cpu")
+    loading = app.layout.children[0]
+    loading.target_components = {**loading.target_components, "working-test-result": "children"}
+    loading.children.append(html.Div([
+        dcc.Dropdown(id="working-test-mode", options=[
+            {"label": mode, "value": mode}
+            for mode in ("legacy", "progress", "cancel", "both", "fast", "error")
+        ], value="legacy", clearable=False),
+        html.Button("Run fixture", id="working-test-run"),
+        html.Button("Other action", id="working-test-other"),
+        dcc.Store(id="working-test-request"),
+        html.Div(id="working-test-result"),
+    ], style={"position": "fixed", "top": "5px", "left": "5px", "zIndex": 10000}))
+    app.clientside_callback(
+        """function(click, mode) {
+          if (!click) return window.dash_clientside.no_update;
+          return {mode: mode, click: click,
+                  id: mode === "legacy" ? null : window.gecoWorking.start()};
+        }""",
+        Output("working-test-request", "data"), Input("working-test-run", "n_clicks"),
+        State("working-test-mode", "value"), prevent_initial_call=True,
+    )
+    release = threading.Event()
+    computation_started = threading.Event()
+
+    def work(operation=None):
+        assert current_device() == "cpu"
+        if operation is not None and mode in ("progress", "both"):
+            operation.report("Computing", 0, 2, "batches")
+        # Actual repeatedly executed native CPU kernels until the browser releases
+        # the gate. Timeout prevents a stranded fixture on assertion failure.
+        deadline = monotonic() + 20
+        hashlib.pbkdf2_hmac("sha256", b"fixture", b"salt", 100000)
+        if operation is not None and mode in ("progress", "both"):
+            operation.report("Computing", 1, 2, "batches")
+        computation_started.set()
+        while not release.is_set():
+            if operation is not None:
+                operation.checkpoint()
+            assert monotonic() < deadline
+            hashlib.pbkdf2_hmac("sha256", b"fixture", b"salt", 100000)
+        if operation is not None and mode in ("progress", "both"):
+            operation.report("Computing", 2, 2, "batches")
+
+    @app.callback(Output("working-test-result", "children"),
+                  Input("working-test-request", "data"), prevent_initial_call=True)
+    def run(request):
+        nonlocal mode
+        mode = request["mode"]
+        if mode == "legacy":
+            work()
+            return "done"
+        try:
+            with app._geco_working.operation(
+                request["id"], progress=mode in ("progress", "both"),
+                cancellable=mode in ("cancel", "both"),
+            ) as operation:
+                if mode == "error":
+                    raise ValueError("controlled failure")
+                if mode != "fast":
+                    work(operation)
+                with operation.commit():
+                    pass
+        except OperationCancelled:
+            return "canceled"
+        except ValueError:
+            return "failed"
+        return "done"
+
+    mode = "legacy"
+    with GeCoServer(app, host="127.0.0.1", port=0) as server:
+        with playwright.sync_playwright() as runner:
+            browser = runner.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000},
+                                    reduced_motion="reduce")
+            overlay = page.locator(".geco-working-overlay")
+            abort = page.locator(".geco-working-abort")
+            bar = page.locator(".geco-working-progress")
+            try:
+                page.goto(server.url)
+                page.locator("#working-test-run").wait_for(state="visible")
+                for choice in ("legacy", "progress", "cancel", "both", "fast", "error"):
+                    release.clear()
+                    computation_started.clear()
+                    page.locator("#working-test-mode").click()
+                    page.get_by_text(choice, exact=True).last.click()
+                    page.locator("#working-test-run").click()
+                    if choice in ("fast", "error"):
+                        playwright.expect(page.locator("#working-test-result")).to_have_text(
+                            "done" if choice == "fast" else "failed", timeout=10000
+                        )
+                        overlay.wait_for(state="hidden")
+                        continue
+                    assert computation_started.wait(10)
+                    overlay.wait_for(state="visible", timeout=10000)
+                    assert page.locator(".geco-working-gecko").evaluate(
+                        "(node) => getComputedStyle(node).animationName"
+                    ) == "none"
+                    if choice in ("progress", "both"):
+                        playwright.expect(bar).to_be_visible()
+                        playwright.expect(bar).to_have_attribute("value", "1")
+                    else:
+                        playwright.expect(bar).not_to_be_visible()
+                    if choice in ("cancel", "both"):
+                        playwright.expect(abort).to_be_visible()
+                        assert page.locator("#working-test-other").evaluate(
+                            "(node) => Boolean(node.closest('[inert]'))"
+                        )
+                        page.keyboard.press("Tab")
+                        playwright.expect(abort).to_be_focused()
+                        page.keyboard.press("Enter")
+                        expected = "canceled"
+                    else:
+                        playwright.expect(abort).not_to_be_visible()
+                        release.set()
+                        expected = "done"
+                    playwright.expect(page.locator("#working-test-result")).to_have_text(
+                        expected, timeout=10000
+                    )
+                    overlay.wait_for(state="hidden")
+                    assert not page.locator("#working-test-other").evaluate(
+                        "(node) => Boolean(node.closest('[inert]'))"
+                    )
+            finally:
+                release.set()
+                browser.close()

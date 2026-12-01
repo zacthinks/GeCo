@@ -828,6 +828,9 @@ def create_app(
     )
     app.index_string = _geco_index_string()
     app._geco_execution_device = device
+    from geometric_coder.ui.working import install_working_controller
+
+    install_working_controller(app)
     if device is not None:
         # Werkzeug serves Dash callbacks in independent request threads.
         # Bind this app's selected device for precisely the request lifetime.
