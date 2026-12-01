@@ -1,0 +1,114 @@
+"""Local, explicit query-document scoring; no geometry or provider mutation."""
+from __future__ import annotations
+
+import re
+import secrets
+from numbers import Integral
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from geometric_coder.runtime_device import current_device, resolve_device
+
+if TYPE_CHECKING:
+    from geometric_coder.project import GeometricCoder
+
+# Approximate parameters, advertised token limit (query and formatting included),
+# and language support. Actual effective context is captured at execution.
+RERANK_MODELS = (
+    ("cross-encoder/ms-marco-MiniLM-L6-v2", "22.7M", 512, "English"),
+    ("cross-encoder/mmarco-mMiniLMv2-L12-H384-v1", "117M", 512, "15 languages"),
+    ("Alibaba-NLP/gte-reranker-modernbert-base", "149M", 8192, "English"),
+    ("BAAI/bge-reranker-v2-m3", "568M", 8192, "Multilingual"),
+    ("Qwen/Qwen3-Reranker-0.6B", "600M", 32768, "100+ languages"),
+)
+
+
+def model_identifier(value: str) -> str:
+    """Accept Hub repository IDs only, never local paths or arbitrary URLs."""
+    clean = str(value).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", clean):
+        raise ValueError("Enter a Hugging Face model identifier (owner/model).")
+    if ".." in clean or "--" in clean:
+        raise ValueError("Invalid Hugging Face model identifier.")
+    return clean
+
+
+def _load_model(model_id: str, revision: str | None, device: str):
+    """Resolve an immutable revision before loading; do not allow remote code."""
+    from huggingface_hub import HfApi
+    from sentence_transformers import CrossEncoder
+
+    # A pinned commit can be reopened from the local HF cache offline.
+    resolved = revision if revision and re.fullmatch(r"[0-9a-f]{40}", revision) else None
+    if resolved is None:
+        resolved = HfApi().model_info(model_id, revision=revision).sha
+    if not resolved or not re.fullmatch(r"[0-9a-f]{40}", resolved):
+        raise ValueError("Could not resolve an immutable model revision.")
+    model = CrossEncoder(
+        model_id, revision=resolved, device=device, trust_remote_code=False,
+        model_kwargs={"use_safetensors": True},
+    )
+    if getattr(model, "num_labels", None) != 1:
+        raise ValueError("Choose a reranker returning one relevance score per pair.")
+    return model, resolved
+
+
+def evaluate_rerank(
+    project: GeometricCoder, query: str, model_id: str, *,
+    sample_size: int | None = None, revision: str | None = None,
+    batch_size: int = 8,
+) -> dict[str, Any]:
+    """Score a fresh uniform sample, committing only after all pairs succeed.
+
+    None means explicitly evaluate the complete atomic corpus. Positions are
+    sorted for bounded indexed reads; the sample itself is without replacement.
+    """
+    model_id = model_identifier(model_id)
+    query = str(query).strip()
+    revision = str(revision).strip() if revision else None
+    cache = project.saved_semantic_searches
+    snapshot = cache.capture_rerank(query, model_id)
+    count = snapshot.unit_count
+    size = count if sample_size is None else sample_size
+    if (isinstance(size, bool) or not isinstance(size, Integral)
+            or not 1 <= size <= count):
+        raise ValueError(f"Sample size must be an integer from 1 to {count}.")
+    if (isinstance(batch_size, bool) or not isinstance(batch_size, Integral)
+            or not 1 <= batch_size <= 128):
+        raise ValueError("Batch size must be an integer from 1 to 128.")
+    seed = secrets.randbits(64)
+    positions = (np.arange(count, dtype=np.int64) if size == count else
+                 np.sort(np.random.default_rng(seed).choice(count, size=size, replace=False)))
+    device = current_device() or resolve_device()
+    model, resolved = _load_model(model_id, revision, device)
+    scores = np.empty(size, dtype=np.float64)
+    for start in range(0, size, batch_size):
+        stop = min(start + batch_size, size)
+        rows = project.database.unit_rows_at_positions(positions[start:stop].tolist())
+        pairs = [(query, row["text"]) for row in rows]
+        values = np.asarray(model.predict(
+            pairs, batch_size=batch_size, show_progress_bar=False,
+            convert_to_numpy=True,
+        ), dtype=np.float64)
+        if values.shape == (len(pairs), 1):
+            values = values[:, 0]
+        if values.shape != (len(pairs),) or not np.isfinite(values).all():
+            raise ValueError("Reranker must return one finite relevance score per pair.")
+        scores[start:stop] = values
+    activation = getattr(model, "activation_fn", None)
+    provenance = {
+        "seed": seed, "selection": "all" if size == count else "uniform_without_replacement",
+        "revision": resolved, "requested_revision": revision, "device": device,
+        "max_length": getattr(model, "max_length", None),
+        "default_prompt_name": getattr(model, "default_prompt_name", None),
+        "prompts": getattr(model, "prompts", None),
+        "score_policy": "model_default_activation",
+        "activation": type(activation).__name__ if activation is not None else None,
+        "text_policy": "atomic_text_only", "batch_size": int(batch_size),
+    }
+    rid = cache.store_rerank(snapshot, positions, scores, provenance=provenance)
+    saved = cache.find_rerank(query, model_id, expected_result_id=rid)
+    if saved is None:
+        raise ValueError("Reranking was replaced or deleted after evaluation.")
+    return saved
