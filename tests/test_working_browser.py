@@ -28,15 +28,16 @@ def test_working_overlay_browser(tmp_path):
     loading = app.layout.children[0]
     loading.target_components = {**loading.target_components, "working-test-result": "children"}
     loading.children.append(html.Div([
-        dcc.Dropdown(id="working-test-mode", options=[
+        dcc.RadioItems(id="working-test-mode", options=[
             {"label": mode, "value": mode}
             for mode in ("legacy", "progress", "cancel", "both", "fast", "error")
-        ], value="legacy", clearable=False),
+        ], value="legacy", inline=True),
         html.Button("Run fixture", id="working-test-run"),
         html.Button("Other action", id="working-test-other"),
         dcc.Store(id="working-test-request"),
         html.Div(id="working-test-result"),
-    ], style={"position": "fixed", "top": "5px", "left": "5px", "zIndex": 10000}))
+    ], style={"position": "fixed", "bottom": "5px", "left": "5px",
+               "zIndex": 10000, "background": "white", "padding": "8px"}))
     app.clientside_callback(
         """function(click, mode) {
           if (!click) return window.dash_clientside.no_update;
@@ -79,7 +80,7 @@ def test_working_overlay_browser(tmp_path):
         ids.append(request["id"])
         if mode == "legacy":
             work()
-            return "done"
+            return f"{request['click']}:done"
         try:
             with app._geco_working.operation(
                 request["id"], progress=mode in ("progress", "both"),
@@ -92,10 +93,10 @@ def test_working_overlay_browser(tmp_path):
                 with operation.commit():
                     published.append(request["id"])
         except OperationCancelled:
-            return "canceled"
+            return f"{request['click']}:canceled"
         except ValueError:
-            return "failed"
-        return "done"
+            return f"{request['click']}:failed"
+        return f"{request['click']}:done"
 
     mode = "legacy"
     with GeCoServer(app, host="127.0.0.1", port=0).start() as server:
@@ -111,17 +112,17 @@ def test_working_overlay_browser(tmp_path):
             try:
                 page.goto(server.url)
                 page.locator("#working-test-run").wait_for(state="visible")
-                for choice in ("legacy", "progress", "cancel", "both", "fast", "error"):
+                overlay.wait_for(state="hidden")
+                for click, choice in enumerate(("legacy", "progress", "cancel", "both", "fast", "error"), 1):
                     print(f"Working overlay case: {choice}", flush=True)
                     release.clear()
                     checkpoint_gate.clear()
                     computation_started.clear()
-                    page.locator("#working-test-mode").click()
-                    page.get_by_text(choice, exact=True).last.click()
+                    page.locator("#working-test-mode").get_by_text(choice, exact=True).click()
                     page.locator("#working-test-run").click()
                     if choice in ("fast", "error"):
                         playwright.expect(page.locator("#working-test-result")).to_have_text(
-                            "done" if choice == "fast" else "failed", timeout=10000
+                            f"{click}:done" if choice == "fast" else f"{click}:failed", timeout=10000
                         )
                         overlay.wait_for(state="hidden")
                         continue
@@ -154,7 +155,7 @@ def test_working_overlay_browser(tmp_path):
                         release.set()
                         expected = "done"
                     playwright.expect(page.locator("#working-test-result")).to_have_text(
-                        expected, timeout=10000
+                        f"{click}:{expected}", timeout=10000
                     )
                     overlay.wait_for(state="hidden")
                     if choice != "legacy":
@@ -169,8 +170,7 @@ def test_working_overlay_browser(tmp_path):
                 release.clear()
                 checkpoint_gate.clear()
                 computation_started.clear()
-                page.locator("#working-test-mode").click()
-                page.get_by_text("both", exact=True).last.click()
+                page.locator("#working-test-mode").get_by_text("both", exact=True).click()
                 page.locator("#working-test-run").click()
                 assert computation_started.wait(10)
                 playwright.expect(abort).to_be_visible()
