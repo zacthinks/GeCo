@@ -1684,3 +1684,28 @@ body:has(#scale-reading-second .context-truncated:not(.context-at-limit)) #scale
 body:has(#scale-prediction-preview .context-truncated:not(.context-at-limit)) #scale-prediction-context-expand {
   display: inline-flex;
 }
+
+/* Optional controls are inserted into the existing custom spinner by working.js. */
+.geco-working-details {
+  display: grid;
+  justify-items: center;
+  gap: 0.55rem;
+  width: 100%;
+}
+.geco-working-details[hidden], .geco-working-details [hidden] {
+  display: none !important;
+}
+.geco-working-details progress {
+  width: min(270px, calc(100vw - 5rem));
+  accent-color: #2f744a;
+}
+.geco-working-details button {
+  border: 1px solid #65766b;
+  border-radius: 6px;
+  padding: 0.45rem 1rem;
+  background: white;
+  color: #17251c;
+  cursor: pointer;
+}
+.geco-working-details button:disabled { cursor: default; opacity: 0.6; }
+.geco-working-details button:focus-visible { outline: 3px solid #2f744a; }
