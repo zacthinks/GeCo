@@ -5,7 +5,7 @@
   let visibleOverlay = null;
   let oldFocus = null;
   let inerted = [];
-  const terminal = new Set(["succeeded", "failed", "canceled"]);
+  const terminal = new Set(["succeeded", "failed", "canceled", "rejected"]);
   const path = id => "/_geco/working/" + id;
   const text = (node, value) => {
     if (node.textContent !== value) node.textContent = value;
@@ -14,8 +14,18 @@
   function restore() {
     for (const node of inerted) node.inert = false;
     inerted = [];
-    if (visibleOverlay && oldFocus && oldFocus.isConnected &&
-        document.activeElement !== oldFocus) oldFocus.focus({preventScroll: true});
+    if (visibleOverlay) {
+      visibleOverlay.setAttribute("role", "status");
+      visibleOverlay.removeAttribute("aria-modal");
+      visibleOverlay.setAttribute("aria-live", "polite");
+      visibleOverlay.setAttribute("aria-busy", "true");
+      const fallback = document.getElementById("geco-app-shell");
+      const target = oldFocus && oldFocus.isConnected ? oldFocus : fallback;
+      if (target && document.activeElement !== target) {
+        if (target === fallback && !target.hasAttribute("tabindex")) target.tabIndex = -1;
+        target.focus({preventScroll: true});
+      }
+    }
     visibleOverlay = null;
     oldFocus = null;
   }
@@ -24,8 +34,12 @@
     if (visibleOverlay !== overlay) {
       restore();
       visibleOverlay = overlay;
-      oldFocus = document.activeElement;
+      oldFocus = active.focus && active.focus.isConnected ? active.focus : document.activeElement;
       overlay.tabIndex = -1;
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.removeAttribute("aria-live");
+      overlay.removeAttribute("aria-busy");
     }
     // Inert only siblings of the overlay/ancestors, never the overlay itself.
     for (let node = overlay; node && node !== document.body; node = node.parentElement) {
@@ -48,6 +62,9 @@
     root.className = "geco-working-details";
     const stage = document.createElement("span");
     stage.className = "geco-working-stage";
+    stage.setAttribute("role", "status");
+    stage.setAttribute("aria-live", "polite");
+    stage.setAttribute("aria-atomic", "true");
     const bar = document.createElement("progress");
     bar.className = "geco-working-progress";
     bar.setAttribute("aria-label", "Operation progress");
@@ -65,19 +82,16 @@
     const overlay = document.querySelector(".geco-working-overlay");
     const visible = overlay && overlay.getClientRects().length &&
       getComputedStyle(overlay).visibility !== "hidden";
-    if (active && visible) active.seenOverlay = true;
     if (!visible || !active || !active.snapshot) {
       restore();
       if (overlay) {
         const details = overlay.querySelector(".geco-working-details");
         if (details) details.hidden = true;
       }
-      if (active && !visible && (active.seenOverlay ||
-          (active.snapshot && terminal.has(active.snapshot.state)))) active = null;
       return;
     }
     const state = active.snapshot;
-    if (!state.progress_enabled && !state.cancellable) {
+    if (state.state !== "pending" && !state.progress_enabled && !state.cancellable) {
       const details = overlay.querySelector(".geco-working-details");
       if (details) details.hidden = true;
       restore();
@@ -92,11 +106,14 @@
     const abort = root.querySelector("button");
     const counts = state.completed !== null && state.total !== null;
     let label = "";
-    if (state.state === "stopping") label = "Stopping at the next safe checkpoint…";
+    if (state.state === "pending") label = "Waiting for operation to start…";
+    else if (state.state === "stopping") label = "Stopping at the next safe checkpoint…";
     else if (state.state === "committing") label = "Finishing — publication in progress";
     else if (terminal.has(state.state)) label = {
-      succeeded: "Finishing…", failed: "Operation failed", canceled: "Canceled"
+      succeeded: "Finishing…", failed: "Operation failed", canceled: "Canceled", rejected: "Request not admitted"
     }[state.state];
+    else if (active.aborting) label = "Cancellation requested — awaiting confirmation…";
+    else if (active.unconfirmed) label = "Cancellation not confirmed. Operation may still be running. Retry Abort.";
     else if (state.progress_enabled && state.stage) {
       label = state.stage + (counts
         ? " — " + state.completed + " / " + state.total + (state.unit ? " " + state.unit : "")
@@ -111,11 +128,30 @@
     } else if (bar.hasAttribute("value")) bar.removeAttribute("value");
     abort.hidden = !state.cancellable;
     abort.disabled = state.state !== "running" || active.aborting;
-    text(abort, active.aborting ? "Requesting abort…" : "Abort");
+    text(abort, active.aborting ? "Requesting abort…" : active.unconfirmed && state.state === "running" ? "Retry Abort" : "Abort");
     const newlyVisible = visibleOverlay !== overlay;
     blockOutside(overlay);
     if (newlyVisible || !overlay.contains(document.activeElement)) {
       (!abort.hidden && !abort.disabled ? abort : overlay).focus({preventScroll: true});
+    }
+  }
+
+  function acceptSnapshot(task, snapshot) {
+    if (active !== task || !snapshot || snapshot.id !== task.id ||
+        !["pending", "running", "stopping", "committing", ...terminal].includes(snapshot.state)) return false;
+    task.snapshot = snapshot;
+    if (snapshot.state !== "running") task.unconfirmed = false;
+    return true;
+  }
+
+  function releaseTerminal(task) {
+    if (active === task && task.snapshot && terminal.has(task.snapshot.state)) {
+      // The operation is terminal, not necessarily the Dash callback. The
+      // original Loading component still owns the viewport until its response.
+      if (!document.querySelector(".geco-working-overlay")?.getClientRects().length) {
+        active = null;
+        render();
+      }
     }
   }
 
@@ -125,27 +161,36 @@
         !task.snapshot.cancellable || task.snapshot.state !== "running") return;
     task.generation++;
     task.aborting = true;
+    task.unconfirmed = false;
     render();
     try {
-      // Polls are ignored while this request is in flight; the next poll refreshes.
       const response = await fetch(path(task.id) + "/abort", {
         method: "POST", credentials: "same-origin", cache: "no-store",
         signal: AbortSignal.timeout(5000)
       });
-      if (response.ok && active === task) task.snapshot = await response.json();
+      if (!response.ok || !acceptSnapshot(task, await response.json())) {
+        throw new Error("Abort was not confirmed");
+      }
+      if (task.snapshot.state === "running") task.unconfirmed = true;
     } catch (_) {
-      // The next heartbeat retries status; never pretend a failed Abort succeeded.
+      // Lost response does not tell us whether the server accepted Abort.
+      task.unconfirmed = true;
     } finally {
       task.aborting = false;
-      if (active === task) render();
+      if (active === task) {
+        render();
+        releaseTerminal(task);
+        void poll();
+      }
     }
   }
 
   async function poll() {
     const task = active;
-    if (!task || task.polling || task.aborting ||
-        (task.snapshot && terminal.has(task.snapshot.state))) {
+    if (!task || !task.registered || task.polling || task.aborting) return;
+    if (task.snapshot && terminal.has(task.snapshot.state)) {
       render();
+      releaseTerminal(task);
       return;
     }
     task.polling = true;
@@ -158,29 +203,73 @@
       if (active !== task || task.aborting || generation !== task.generation) return;
       if (response.ok) {
         const snapshot = await response.json();
-        if (active === task && !task.aborting && generation === task.generation &&
-            snapshot.id === task.id) task.snapshot = snapshot;
-      } else if (response.status === 404 && Date.now() - task.started > 10000) {
-        // Rejected callback, or an expired terminal record; do not decorate another run.
+        if (active === task && !task.aborting && generation === task.generation) {
+          acceptSnapshot(task, snapshot);
+        }
+      } else if (response.status === 404) {
+        // A previously registered ticket is no longer known to this server.
+        // Admission requires the ticket; it cannot begin late or be live.
         active = null;
       }
     } catch (_) {
-      // Transient network failure: preserve current state and retry.
+      // Transient network failure: preserve identity and retry.
     } finally {
       task.polling = false;
       render();
+      releaseTerminal(task);
     }
   }
 
   window.gecoWorking = {
-    start() {
+    async start() {
+      // Guard before awaiting registration, including the 450ms loader delay.
+      if (active) {
+        releaseTerminal(active);
+        if (active) return null;
+      }
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const id = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-      active = {id, started: Date.now(), snapshot: null, polling: false,
-        aborting: false, generation: 0, seenOverlay: false};
-      render();
-      void poll();
-      return id;
+      const task = {id, snapshot: null, registered: false, polling: false,
+        aborting: false, unconfirmed: false, generation: 0, focus: document.activeElement};
+      active = task;
+      try {
+        const response = await fetch(path(id) + "/register", {
+          method: "POST", credentials: "same-origin", cache: "no-store",
+          signal: AbortSignal.timeout(5000)
+        });
+        if (!response.ok || !acceptSnapshot(task, await response.json()) ||
+            task.snapshot.state !== "pending") throw new Error("Unable to register operation");
+        task.registered = true;
+        void poll();
+        return id;
+      } catch (_) {
+        // No callback was submitted; retire any ticket created despite a lost response.
+        navigator.sendBeacon(path(id) + "/discard");
+        if (active === task) active = null;
+        return null;
+      }
+    },
+    async finish(id) {
+      // A correlated callback result can retire a ticket that was never used.
+      // It cannot detach a still-executing operation (e.g. rejected duplicate).
+      const task = active;
+      if (!task || task.id !== id || !task.registered) return;
+      if (task.snapshot && terminal.has(task.snapshot.state)) { releaseTerminal(task); return; }
+      task.generation++;
+      try {
+        const response = await fetch(path(id) + "/discard", {
+          method: "POST", credentials: "same-origin", cache: "no-store",
+          signal: AbortSignal.timeout(5000)
+        });
+        if (active !== task) return;
+        if (response.ok) acceptSnapshot(task, await response.json());
+        else if (response.status === 404) active = null;
+      } catch (_) {
+        // Polling / ticket expiry still recovers from an absent response.
+      } finally {
+        render();
+        releaseTerminal(task);
+      }
     }
   };
   document.addEventListener("keydown", event => {
@@ -192,6 +281,7 @@
   window.addEventListener("pagehide", () => {
     if (active && (!active.snapshot || !terminal.has(active.snapshot.state))) {
       navigator.sendBeacon(path(active.id) + "/abort");
+      navigator.sendBeacon(path(active.id) + "/discard");
     }
     active = null;
     restore();

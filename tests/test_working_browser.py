@@ -16,7 +16,7 @@ def test_working_overlay_browser(tmp_path):
     from geometric_coder.runtime_device import current_device
     from geometric_coder.ui.app import create_app
     from geometric_coder.ui.server import GeCoServer
-    from geometric_coder.ui.working import OperationCancelled
+    from geometric_coder.ui.working import OperationCancelled, WorkingBusy
 
     project = GeometricCoder.create(
         project_dir=tmp_path / "working.geco",
@@ -39,10 +39,11 @@ def test_working_overlay_browser(tmp_path):
     ], style={"position": "fixed", "bottom": "5px", "left": "5px",
                "zIndex": 10000, "background": "white", "padding": "8px"}))
     app.clientside_callback(
-        """function(click, mode) {
+        """async function(click, mode) {
           if (!click) return window.dash_clientside.no_update;
-          return {mode: mode, click: click,
-                  id: mode === "legacy" ? null : window.gecoWorking.start()};
+          const id = mode === "legacy" ? null : await window.gecoWorking.start();
+          if (mode !== "legacy" && !id) return window.dash_clientside.no_update;
+          return {mode: mode, click: click, id: id};
         }""",
         Output("working-test-request", "data"), Input("working-test-run", "n_clicks"),
         State("working-test-mode", "value"), prevent_initial_call=True,
@@ -84,7 +85,7 @@ def test_working_overlay_browser(tmp_path):
         try:
             with app._geco_working.operation(
                 request["id"], progress=mode in ("progress", "both"),
-                cancellable=mode in ("cancel", "both"),
+                cancellable=mode in ("cancel", "both"), registered=True,
             ) as operation:
                 if mode == "error":
                     raise ValueError("controlled failure")
@@ -94,6 +95,8 @@ def test_working_overlay_browser(tmp_path):
                     published.append(request["id"])
         except OperationCancelled:
             return f"{request['click']}:canceled"
+        except WorkingBusy:
+            return f"{request['click']}:busy"
         except ValueError:
             return f"{request['click']}:failed"
         return f"{request['click']}:done"
@@ -138,12 +141,35 @@ def test_working_overlay_browser(tmp_path):
                         playwright.expect(bar).not_to_be_visible()
                     if choice in ("cancel", "both"):
                         playwright.expect(abort).to_be_visible()
+                        # The guarded start must not replace the admitted identity.
+                        assert page.evaluate("async () => await window.gecoWorking.start()") is None
+                        assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "running"
+                        held = []
+                        pattern = "**/_geco/working/*/abort"
+                        page.route(pattern, lambda route: held.append(route))
                         assert page.locator("#working-test-other").evaluate(
                             "(node) => Boolean(node.closest('[inert]'))"
                         )
                         page.keyboard.press("Tab")
                         playwright.expect(abort).to_be_focused()
                         page.keyboard.press("Enter")
+                        playwright.expect(page.locator(".geco-working-stage")).to_contain_text(
+                            "awaiting confirmation"
+                        )
+                        playwright.expect(abort).to_be_disabled()
+                        assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "running"
+                        # Reject before server acceptance, or lose an accepted response.
+                        assert len(held) == 1
+                        if choice == "both":
+                            assert app._geco_working.abort(ids[-1])["state"] == "stopping"
+                        held[0].abort()
+                        page.unroute(pattern)
+                        if choice == "cancel":
+                            playwright.expect(page.locator(".geco-working-stage")).to_contain_text(
+                                "Cancellation not confirmed"
+                            )
+                            playwright.expect(abort).to_have_text("Retry Abort")
+                            abort.click()
                         playwright.expect(page.locator(".geco-working-stage")).to_contain_text("Stopping")
                         playwright.expect(abort).to_be_disabled()
                         playwright.expect(overlay).to_be_visible()
@@ -163,6 +189,8 @@ def test_working_overlay_browser(tmp_path):
                         assert app._geco_working.status(ids[-1])["state"] == (
                             "canceled" if expected == "canceled" else "succeeded"
                         )
+                    if choice != "legacy":
+                        playwright.expect(page.locator("#working-test-run")).to_be_focused()
                     assert not page.locator("#working-test-other").evaluate(
                         "(node) => Boolean(node.closest('[inert]'))"
                     )

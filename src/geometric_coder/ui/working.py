@@ -127,6 +127,9 @@ class WorkingController:
         self._lease = lease
         self._terminal_ttl = terminal_ttl
         self._terminal_limit = terminal_limit
+        # A registration is an admission ticket, not a queued task. Browser
+        # callbacks must consume one; expired tickets cannot execute late.
+        self._pending: dict[str, tuple[float, dict[str, Any]]] = {}
         self._lock = RLock()
         self._active: WorkingOperation | None = None
         self._terminal: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -139,6 +142,11 @@ class WorkingController:
         ) is not None
 
     def _prune(self) -> None:
+        now = self._clock()
+        for key, (registered, snapshot) in list(self._pending.items()):
+            if now - registered >= self._lease:
+                del self._pending[key]
+                self._terminal[key] = (now, {**snapshot, "state": "rejected"})
         while self._terminal:
             timestamp, _ = next(iter(self._terminal.values()))
             if (
@@ -154,16 +162,58 @@ class WorkingController:
         self._active = None
         self._prune()
 
+    def register(self, operation_id: str) -> dict[str, Any] | None:
+        """Register a browser ticket; never enqueue or start computation."""
+        if not self._valid_id(operation_id):
+            return None
+        with self._lock:
+            self._prune()
+            existing = self.status(operation_id, heartbeat=False)
+            if existing is not None:
+                return existing
+            snapshot = {
+                "id": operation_id, "state": "pending", "progress_enabled": False,
+                "cancellable": False, "stage": None, "completed": None,
+                "total": None, "unit": None,
+            }
+            if self._closed or len(self._pending) >= self._terminal_limit:
+                return {**snapshot, "state": "rejected"}
+            self._pending[operation_id] = (self._clock(), snapshot)
+            return dict(snapshot)
+
+    def discard_pending(self, operation_id: str) -> dict[str, Any] | None:
+        """Retire an unused ticket; never detach an admitted operation."""
+        with self._lock:
+            self._prune()
+            pending = self._pending.pop(operation_id, None)
+            if pending is not None:
+                self._terminal[operation_id] = (
+                    self._clock(), {**pending[1], "state": "rejected"},
+                )
+                self._prune()
+            return self.status(operation_id, heartbeat=False)
+
     @contextmanager
     def operation(
         self, operation_id: str, *, progress: bool = False, cancellable: bool = False,
+        registered: bool = False,
     ) -> Iterator[WorkingOperation]:
         if not self._valid_id(operation_id):
             raise ValueError("Invalid working operation ID")
         with self._lock:
             self._prune()
-            if self._closed or self._active is not None or operation_id in self._terminal:
-                raise WorkingBusy("Working operation unavailable or already submitted")
+            pending = self._pending.pop(operation_id, None)
+            if (
+                self._closed or self._active is not None or operation_id in self._terminal
+                or (registered and pending is None)
+            ):
+                # Never replace an active ID's status when a duplicate is rejected.
+                if pending is not None:
+                    self._terminal[operation_id] = (
+                        self._clock(), {**pending[1], "state": "rejected"},
+                    )
+                    self._prune()
+                raise WorkingBusy("Another operation is running, or this request expired. Try again.")
             operation = WorkingOperation(
                 self, operation_id, progress=progress, cancellable=cancellable,
             )
@@ -200,6 +250,9 @@ class WorkingController:
                 if heartbeat:
                     operation._heartbeat = self._clock()
                 return operation._snapshot()
+            pending = self._pending.get(operation_id)
+            if pending is not None:
+                return dict(pending[1])
             terminal = self._terminal.get(operation_id)
             return dict(terminal[1]) if terminal else None
 
@@ -217,6 +270,8 @@ class WorkingController:
         """Stop admission and signal eligible active work, never kill a thread."""
         with self._lock:
             self._closed = True
+            for key in list(self._pending):
+                self.discard_pending(key)
             if self._active is not None:
                 self.abort(self._active._id)
 
@@ -233,6 +288,14 @@ def install_working_controller(app: Any) -> WorkingController:
         result.status_code = 200 if snapshot is not None else 404
         result.headers["Cache-Control"] = "no-store"
         return result
+
+    @app.server.post("/_geco/working/<operation_id>/register")
+    def working_register(operation_id: str) -> Any:
+        return response(controller.register(operation_id))
+
+    @app.server.post("/_geco/working/<operation_id>/discard")
+    def working_discard(operation_id: str) -> Any:
+        return response(controller.discard_pending(operation_id))
 
     @app.server.get("/_geco/working/<operation_id>")
     def working_status(operation_id: str) -> Any:

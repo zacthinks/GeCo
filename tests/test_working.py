@@ -162,3 +162,34 @@ def test_existing_execution_context_and_transport():
                 assert client.get(route + "/abort").status_code == 405
                 assert client.post(route + "/abort").json["state"] == "stopping"
             operation.checkpoint()
+
+
+def test_browser_tickets_delayed_admission_expiry_and_rejection():
+    now = [0.0]
+    controller = WorkingController(clock=lambda: now[0], lease=60)
+    first, second, expired, unused = map(identity, (11, 12, 13, 14))
+    assert controller.register(first)["state"] == "pending"
+    now[0] = 11
+    assert controller.status(first)["state"] == "pending"
+    with controller.operation(first, cancellable=True, registered=True):
+        assert controller.register(second)["state"] == "pending"
+        with pytest.raises(WorkingBusy):
+            with controller.operation(second, registered=True):
+                pass
+        assert controller.status(second)["state"] == "rejected"
+        with pytest.raises(WorkingBusy):
+            with controller.operation(first, registered=True):
+                pass
+        assert controller.discard_pending(first)["state"] == "running"
+        assert controller.status(first)["state"] == "running"
+    assert controller.register(expired)["state"] == "pending"
+    now[0] += 60
+    assert controller.status(expired)["state"] == "rejected"
+    with pytest.raises(WorkingBusy):
+        with controller.operation(expired, registered=True):
+            pass
+    assert controller.register(unused)["state"] == "pending"
+    assert controller.discard_pending(unused)["state"] == "rejected"
+    with pytest.raises(WorkingBusy):
+        with controller.operation(unused, registered=True):
+            pass

@@ -121,15 +121,26 @@ need no changes. Use the existing targeted output (or add the new output to the 
 loading target list); the indicator remains driven by Dash until the callback returns.
 
 For a user-initiated operation, a clientside callback calls
-`window.gecoWorking.start()` and stores the returned opaque ID with the captured
-request parameters in an in-memory Store. Its server callback uses:
+`await window.gecoWorking.start()` and stores the returned opaque ID with the captured
+request parameters in an in-memory Store. If it returns null, return
+`window.dash_clientside.no_update` for the request (duplicate start or registration
+failure); the caller may report that no new operation was submitted. Use an async
+clientside callback. A lightweight server registration is an admission ticket, not
+a queue: a pending ticket is valid for 60 seconds and must be consumed by the
+callback. No overlay transition or pre-admission status poll releases an active
+identity. The ticket expiry is enforced server-side, so expired requests cannot
+execute late. A correlated result can call `window.gecoWorking.finish(id)`
+to discard an unused ticket; this never detaches active computation. Otherwise
+terminal polling clears the identity after the loader hides. A callback transport
+failure before admission recovers when its unused ticket expires. A lost registration
+response submits no callback and attempts to discard the ticket. Its server callback uses:
 
 ```python
-from geometric_coder.ui.working import OperationCancelled
+from geometric_coder.ui.working import OperationCancelled, WorkingBusy
 
 try:
     with app._geco_working.operation(
-        operation_id, progress=True, cancellable=True
+        operation_id, progress=True, cancellable=True, registered=True
     ) as operation:
         operation.report("Scoring", 0, number_of_batches, "batches")
         for index, batch in enumerate(batches):
@@ -141,12 +152,16 @@ try:
 except OperationCancelled:
     # Return canceled status and preserve the prior result.
     ...
+except WorkingBusy as error:
+    # Return a comprehensible busy/expired status; preserve prior results.
+    ...
 ```
 
 Report stage only if counts are unknown; never fabricate a percentage. Report counts
 must be integral, bounded and monotonic within a stage, with a fixed total once known.
 The optional `commit()` context arbitrates Abort against final publication, not database
 rollback: consumers own atomic transactions, validation of captured inputs, and cleanup.
+Wrap the entire final transaction, including its exit/commit, in this context.
 Check cancellation between meaningful units and before publication. Native calls cannot
 be interrupted. A commit that has begun cannot subsequently be canceled. A read-only
 operation can omit commit; normal exit arbitrates against pending cancellation.
@@ -156,7 +171,13 @@ legacy callbacks, separate launches or direct project APIs. The existing synchro
 request thread retains its device and database/provider connection policy. Poll and Abort
 use separate lightweight HTTP requests and the opaque operation ID. Browser departure
 requests Abort where supported; a 60-second heartbeat lease also protects against
-disconnection at the next cooperative checkpoint. Terminal snapshots are retained at
+disconnection at the next cooperative checkpoint. Background-tab timer throttling,
+system sleep or a transient outage can also exceed the lease; a late heartbeat
+cannot reverse an accepted stop. A departure beacon before admission is best effort;
+ticket expiry is the fallback. Abort immediately acknowledges the local request,
+then displays server-confirmed Stopping or Finishing, or unconfirmed/retry status
+if transport fails. A lost response is not proof that cancellation was rejected.
+Terminal snapshots are retained at
 most five minutes and 32 entries, with no scientific results stored in the controller.
 Closing the launch rejects further admissions and signals Abort to eligible work; an
 opaque native call can still finish on its original request thread after HTTP shutdown.
