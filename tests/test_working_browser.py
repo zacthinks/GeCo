@@ -177,12 +177,18 @@ def test_working_overlay_browser(tmp_path):
                         if choice == "both":
                             # Capture a running snapshot before Abort, but hold
                             # delivery until the server has accepted cancellation.
-                            def hold_status(route):
-                                stale.append((route, route.fetch().json()))
-                            page.route(status_pattern, hold_status, times=1)
-                            with page.expect_request(status_pattern):
-                                pass
-                            assert stale and stale[0][1]["state"] == "running"
+                            # Request notification precedes completion of the
+                            # interception callback. Wait for the captured route
+                            # while pumping Playwright's event loop, then fetch
+                            # the actual snapshot outside the route handler.
+                            page.route(status_pattern, lambda route: stale.append(route), times=1)
+                            deadline = monotonic() + 3
+                            while not stale:
+                                assert monotonic() < deadline, "status route was not intercepted"
+                                page.wait_for_timeout(20)
+                            stale_route = stale[0]
+                            stale_snapshot = stale_route.fetch(timeout=2000).json()
+                            assert stale_snapshot["state"] == "running"
                         pattern = "**/_geco/working/*/abort"
                         page.route(pattern, lambda route: held.append(route))
                         assert page.locator("#working-test-other").evaluate(
@@ -197,6 +203,10 @@ def test_working_overlay_browser(tmp_path):
                         )
                         playwright.expect(abort).to_be_disabled()
                         assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "running"
+                        deadline = monotonic() + 3
+                        while not held:
+                            assert monotonic() < deadline, "Abort route was not intercepted"
+                            page.wait_for_timeout(20)
                         assert len(held) == 1
                         if choice == "commit":
                             # Commit wins while the Abort request is still in flight.
@@ -213,7 +223,7 @@ def test_working_overlay_browser(tmp_path):
                             if choice == "both":
                                 # The POST really reaches the server; only its
                                 # response is lost. Deliver the stale GET afterward.
-                                response = held[0].fetch()
+                                response = held[0].fetch(timeout=2000)
                                 assert response.json()["state"] == "stopping"
                             held[0].abort()
                             page.unroute(pattern)
@@ -224,7 +234,7 @@ def test_working_overlay_browser(tmp_path):
                                 playwright.expect(abort).to_have_text("Retry Abort")
                                 abort.click()
                             else:
-                                stale[0][0].fulfill(json=stale[0][1])
+                                stale_route.fulfill(json=stale_snapshot)
                             playwright.expect(page.locator(".geco-working-stage")).to_contain_text("Stopping")
                             playwright.expect(abort).to_be_disabled()
                             playwright.expect(overlay).to_be_visible()
@@ -283,4 +293,5 @@ def test_working_overlay_browser(tmp_path):
                 commit_gate.set()
                 checkpoint_gate.set()
                 release.set()
+                page.unroute_all(behavior="ignoreErrors")
                 browser.close()
