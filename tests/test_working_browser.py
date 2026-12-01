@@ -172,23 +172,32 @@ def test_working_overlay_browser(tmp_path):
                         assert page.evaluate("async () => await window.gecoWorking.start()") is None
                         assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "running"
                         held = []
-                        stale = []
-                        status_pattern = f"**/_geco/working/{ids[-1]}"
                         if choice == "both":
-                            # Capture a running snapshot before Abort, but hold
-                            # delivery until the server has accepted cancellation.
-                            # Request notification precedes completion of the
-                            # interception callback. Wait for the captured route
-                            # while pumping Playwright's event loop, then fetch
-                            # the actual snapshot outside the route handler.
-                            page.route(status_pattern, lambda route: stale.append(route), times=1)
-                            deadline = monotonic() + 3
-                            while not stale:
-                                assert monotonic() < deadline, "status route was not intercepted"
-                                page.wait_for_timeout(20)
-                            stale_route = stale[0]
-                            stale_snapshot = stale_route.fetch(timeout=2000).json()
-                            assert stale_snapshot["state"] == "running"
+                            # Gate one real GET response at the browser fetch
+                            # boundary instead of retaining a one-shot Playwright
+                            # route after its handler has returned. Its payload
+                            # must predate Abort; subsequent GETs are untouched.
+                            page.evaluate("""id => {
+                                const original = window.fetch;
+                                const gate = {snapshot: null, release: null};
+                                window.workingTestStale = gate;
+                                window.fetch = async function(input, init) {
+                                    if (String(input) !== '/_geco/working/' + id) {
+                                        return original.call(this, input, init);
+                                    }
+                                    window.fetch = original;
+                                    const response = await original.call(this, input, init);
+                                    gate.snapshot = await response.clone().json();
+                                    await new Promise(resolve => { gate.release = resolve; });
+                                    return response;
+                                };
+                            }""", ids[-1])
+                            page.wait_for_function(
+                                "Boolean(window.workingTestStale?.release)", timeout=3000
+                            )
+                            assert page.evaluate(
+                                "window.workingTestStale.snapshot.state"
+                            ) == "running"
                         pattern = "**/_geco/working/*/abort"
                         page.route(pattern, lambda route: held.append(route))
                         assert page.locator("#working-test-other").evaluate(
@@ -234,7 +243,7 @@ def test_working_overlay_browser(tmp_path):
                                 playwright.expect(abort).to_have_text("Retry Abort")
                                 abort.click()
                             else:
-                                stale_route.fulfill(json=stale_snapshot)
+                                page.evaluate("window.workingTestStale.release()")
                             playwright.expect(page.locator(".geco-working-stage")).to_contain_text("Stopping")
                             playwright.expect(abort).to_be_disabled()
                             playwright.expect(overlay).to_be_visible()

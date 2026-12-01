@@ -303,7 +303,11 @@
     restore();
   });
   function init() {
-    new MutationObserver(render).observe(document.body, {
+    // Legacy callbacks do not opt in. Do not inspect layout on their
+    // (potentially frequent Plotly/Dash) DOM mutations.
+    new MutationObserver(() => {
+      if (active || visibleOverlay) render();
+    }).observe(document.body, {
       childList: true, subtree: true, attributes: true,
       attributeFilter: ["class", "style"]
     });
