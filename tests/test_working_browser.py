@@ -48,6 +48,9 @@ def test_working_overlay_browser(tmp_path):
     )
     release = threading.Event()
     computation_started = threading.Event()
+    checkpoint_gate = threading.Event()
+    published = []
+    ids = []
 
     def work(operation=None):
         assert current_device() == "cpu"
@@ -61,7 +64,7 @@ def test_working_overlay_browser(tmp_path):
             operation.report("Computing", 1, 2, "batches")
         computation_started.set()
         while not release.is_set():
-            if operation is not None:
+            if operation is not None and checkpoint_gate.is_set():
                 operation.checkpoint()
             assert monotonic() < deadline
             hashlib.pbkdf2_hmac("sha256", b"fixture", b"salt", 100000)
@@ -73,6 +76,7 @@ def test_working_overlay_browser(tmp_path):
     def run(request):
         nonlocal mode
         mode = request["mode"]
+        ids.append(request["id"])
         if mode == "legacy":
             work()
             return "done"
@@ -86,7 +90,7 @@ def test_working_overlay_browser(tmp_path):
                 if mode != "fast":
                     work(operation)
                 with operation.commit():
-                    pass
+                    published.append(request["id"])
         except OperationCancelled:
             return "canceled"
         except ValueError:
@@ -107,6 +111,7 @@ def test_working_overlay_browser(tmp_path):
                 page.locator("#working-test-run").wait_for(state="visible")
                 for choice in ("legacy", "progress", "cancel", "both", "fast", "error"):
                     release.clear()
+                    checkpoint_gate.clear()
                     computation_started.clear()
                     page.locator("#working-test-mode").click()
                     page.get_by_text(choice, exact=True).last.click()
@@ -135,6 +140,11 @@ def test_working_overlay_browser(tmp_path):
                         page.keyboard.press("Tab")
                         playwright.expect(abort).to_be_focused()
                         page.keyboard.press("Enter")
+                        playwright.expect(page.locator(".geco-working-stage")).to_contain_text("Stopping")
+                        playwright.expect(abort).to_be_disabled()
+                        playwright.expect(overlay).to_be_visible()
+                        assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "stopping"
+                        checkpoint_gate.set()
                         expected = "canceled"
                     else:
                         playwright.expect(abort).not_to_be_visible()
@@ -144,9 +154,36 @@ def test_working_overlay_browser(tmp_path):
                         expected, timeout=10000
                     )
                     overlay.wait_for(state="hidden")
+                    if choice != "legacy":
+                        assert (ids[-1] in published) == (expected == "done")
+                        assert app._geco_working.status(ids[-1])["state"] == (
+                            "canceled" if expected == "canceled" else "succeeded"
+                        )
                     assert not page.locator("#working-test-other").evaluate(
                         "(node) => Boolean(node.closest('[inert]'))"
                     )
+                # Depart during cancellable computation, then check the server outcome.
+                release.clear()
+                checkpoint_gate.clear()
+                computation_started.clear()
+                page.locator("#working-test-mode").click()
+                page.get_by_text("both", exact=True).last.click()
+                page.locator("#working-test-run").click()
+                assert computation_started.wait(10)
+                playwright.expect(abort).to_be_visible()
+                departed_id = ids[-1]
+                page.goto("about:blank")
+                deadline = monotonic() + 5
+                while app._geco_working.status(departed_id, heartbeat=False)["state"] == "running":
+                    assert monotonic() < deadline
+                    threading.Event().wait(0.02)
+                checkpoint_gate.set()
+                deadline = monotonic() + 5
+                while app._geco_working.status(departed_id, heartbeat=False)["state"] != "canceled":
+                    assert monotonic() < deadline
+                    threading.Event().wait(0.02)
+                assert departed_id not in published
             finally:
+                checkpoint_gate.set()
                 release.set()
                 browser.close()

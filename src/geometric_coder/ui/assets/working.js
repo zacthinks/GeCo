@@ -65,17 +65,24 @@
     const overlay = document.querySelector(".geco-working-overlay");
     const visible = overlay && overlay.getClientRects().length &&
       getComputedStyle(overlay).visibility !== "hidden";
+    if (active && visible) active.seenOverlay = true;
     if (!visible || !active || !active.snapshot) {
       restore();
       if (overlay) {
         const details = overlay.querySelector(".geco-working-details");
         if (details) details.hidden = true;
       }
-      if (active && active.snapshot && terminal.has(active.snapshot.state)) active = null;
+      if (active && !visible && (active.seenOverlay ||
+          (active.snapshot && terminal.has(active.snapshot.state)))) active = null;
       return;
     }
     const state = active.snapshot;
-    if (!state.progress_enabled && !state.cancellable) return;
+    if (!state.progress_enabled && !state.cancellable) {
+      const details = overlay.querySelector(".geco-working-details");
+      if (details) details.hidden = true;
+      restore();
+      return;
+    }
     const card = overlay.querySelector(".geco-working-card");
     if (!card) return;
     const root = controls(card);
@@ -116,12 +123,14 @@
     const task = active;
     if (!task || !task.snapshot || task.aborting ||
         !task.snapshot.cancellable || task.snapshot.state !== "running") return;
+    task.generation++;
     task.aborting = true;
     render();
     try {
       // Polls are ignored while this request is in flight; the next poll refreshes.
       const response = await fetch(path(task.id) + "/abort", {
-        method: "POST", credentials: "same-origin", cache: "no-store"
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        signal: AbortSignal.timeout(5000)
       });
       if (response.ok && active === task) task.snapshot = await response.json();
     } catch (_) {
@@ -168,16 +177,12 @@
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const id = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
       active = {id, started: Date.now(), snapshot: null, polling: false,
-        aborting: false, generation: 0};
+        aborting: false, generation: 0, seenOverlay: false};
       render();
       void poll();
       return id;
     }
   };
-  // A transport response from before an Abort must not overwrite its newer state.
-  document.addEventListener("click", event => {
-    if (active && event.target.closest?.(".geco-working-abort")) active.generation++;
-  }, true);
   document.addEventListener("keydown", event => {
     if (!visibleOverlay || event.key !== "Tab") return;
     event.preventDefault();
@@ -194,7 +199,7 @@
   function init() {
     new MutationObserver(render).observe(document.body, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ["class", "style", "hidden"]
+      attributeFilter: ["class", "style"]
     });
     setInterval(poll, 200);
   }

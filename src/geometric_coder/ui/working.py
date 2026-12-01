@@ -22,9 +22,6 @@ class WorkingBusy(RuntimeError):
     """The launch cannot admit another opted-in operation."""
 
 
-_TERMINAL = frozenset({"succeeded", "failed", "canceled"})
-
-
 class WorkingOperation:
     """One synchronous operation, owned by its executing request."""
 
