@@ -16,6 +16,7 @@ from sklearn.model_selection import StratifiedKFold
 from geometric_coder.classifiers import fit_classifier, normalize_hyperparameters
 from geometric_coder.configuration import configurations_equal
 from geometric_coder.geometry.base import Matrix
+from geometric_coder.probability import estimator_probabilities as estimator_probabilities
 
 
 @dataclass(frozen=True)
@@ -221,24 +222,3 @@ def select_aggregation_hyperparameters(
     selected = min(results, key=lambda row: row["mean_log_loss"])["hyperparameters"]
     return dict(selected), {"method": "oof_matrix_cv", "metric": "log_loss",
                             "folds": folds, "seed": 0, "results": results}
-
-
-def estimator_probabilities(estimator: Any, matrix: Matrix, *, positive_class: int = 1) -> np.ndarray:
-    """Execute a binary fitted probability estimator without algorithm dispatch."""
-    width = getattr(estimator, "n_features_in_", None)
-    if width is not None and int(width) != matrix.shape[1]:
-        raise ValueError("Estimator feature width does not match committee inputs.")
-    if not callable(getattr(estimator, "predict_proba", None)):
-        raise ValueError("Learned aggregation requires a fitted probability estimator.")
-    classes = np.asarray(getattr(estimator, "classes_", []))
-    if classes.shape != (2,) or len(np.unique(classes)) != 2:
-        raise ValueError("Learned aggregation requires two fitted estimator classes.")
-    index = np.flatnonzero(classes == positive_class)
-    if index.size != 1:
-        raise ValueError("Positive class is absent from estimator classes.")
-    if matrix.shape[0] == 0:
-        return np.empty(0, dtype=float)
-    raw = np.asarray(estimator.predict_proba(matrix), dtype=float)
-    if raw.shape != (matrix.shape[0], 2) or not np.isfinite(raw).all() or np.any((raw < 0) | (raw > 1)):
-        raise ValueError("Estimator returned invalid probabilities.")
-    return raw[:, int(index[0])]
