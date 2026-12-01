@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import zlib
+from dataclasses import dataclass
+from numbers import Integral
 from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
@@ -16,6 +18,19 @@ from geometric_coder.exceptions import ConfigurationError
 
 if TYPE_CHECKING:
     from geometric_coder.project import GeometricCoder
+
+
+@dataclass(frozen=True)
+class RerankSnapshot:
+    """Source and result-slot identity captured before model evaluation."""
+
+    query: str
+    model_id: str
+    query_id: int | None
+    result_id: int | None
+    result_revision: int
+    signature: str
+    unit_count: int
 
 
 class SavedSemanticSearches:
@@ -85,6 +100,7 @@ class SavedSemanticSearches:
                 "INSERT OR IGNORE INTO semantic_queries(query, created_at) "
                 "VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))", (clean,),
             )
+            con.execute("UPDATE semantic_queries SET cosine_registered=1 WHERE query=?", (clean,))
             return int(con.execute(
                 "SELECT query_id FROM semantic_queries WHERE query = ?", (clean,),
             ).fetchone()[0])
@@ -93,7 +109,7 @@ class SavedSemanticSearches:
         """Return an existing query identity without registering or reviving it."""
         with self.project.database.connect() as con:
             row = con.execute(
-                "SELECT query_id FROM semantic_queries WHERE query = ?",
+                "SELECT query_id FROM semantic_queries WHERE query = ? AND cosine_registered=1",
                 (str(query).strip(),),
             ).fetchone()
         return int(row[0]) if row is not None else None
@@ -102,7 +118,7 @@ class SavedSemanticSearches:
         with self.project.database.connect() as con:
             return [dict(x) for x in con.execute(
                 "SELECT query_id, query, created_at FROM semantic_queries "
-                "ORDER BY created_at DESC, query_id DESC"
+                "WHERE cosine_registered=1 ORDER BY created_at DESC, query_id DESC"
             )]
 
     def delete_query(self, query_id: int) -> None:
@@ -120,7 +136,7 @@ class SavedSemanticSearches:
             row = con.execute(
                 """SELECT r.*, q.query FROM semantic_search_results r
                    JOIN semantic_queries q ON q.query_id=r.query_id
-                   WHERE q.query=? AND r.geometry_id=?
+                   WHERE q.query=? AND r.method='cosine' AND r.geometry_id=?
                    AND (? IS NULL OR q.query_id=?)""",
                 (clean, int(geometry_id), expected_query_id, expected_query_id),
             ).fetchone()
@@ -167,6 +183,7 @@ class SavedSemanticSearches:
                     "VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
                     (clean,),
                 )
+                con.execute("UPDATE semantic_queries SET cosine_registered=1 WHERE query=?", (clean,))
                 qid = int(con.execute(
                     "SELECT query_id FROM semantic_queries WHERE query=?", (clean,),
                 ).fetchone()[0])
@@ -174,7 +191,7 @@ class SavedSemanticSearches:
                 # UI requests capture query identity *before* computation.
                 # If deletion won the race, never register a replacement row.
                 row = con.execute(
-                    "SELECT query_id FROM semantic_queries WHERE query_id=? AND query=?",
+                    "SELECT query_id FROM semantic_queries WHERE query_id=? AND query=? AND cosine_registered=1",
                     (int(expected_query_id), clean),
                 ).fetchone()
                 if row is None:
@@ -191,3 +208,197 @@ class SavedSemanticSearches:
                 (qid, int(geometry_id), signature, count, blob, json.dumps(chosen)),
             )
             return qid
+
+
+    @staticmethod
+    def _rerank_source(con) -> tuple[str, int]:
+        """Fingerprint ordered keys and immutable local source-text revision."""
+        revision = con.execute(
+            "SELECT source_revision FROM semantic_search_revisions WHERE singleton=1"
+        ).fetchone()[0]
+        hasher = hashlib.sha256(str(revision).encode("ascii") + b"\n")
+        count = 0
+        for row in con.execute(
+            "SELECT row_position, unit_id, user_key_json FROM units ORDER BY row_position"
+        ):
+            if int(row["row_position"]) != count:
+                raise ValueError("Atomic corpus positions are not contiguous.")
+            hasher.update(json.dumps(
+                [count, int(row["unit_id"]), json.loads(row["user_key_json"])],
+                sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8"))
+            hasher.update(b"\n")
+            count += 1
+        return hasher.hexdigest(), count
+
+    @staticmethod
+    def _rerank_identity(query: str, model_id: str) -> tuple[str, str]:
+        clean, model = str(query).strip(), str(model_id).strip()
+        if not clean or not model:
+            raise ValueError("A nonempty query and model identifier are required.")
+        return clean, model
+
+    @staticmethod
+    def _rerank_slot(con, query: str, model_id: str):
+        return con.execute(
+            """SELECT q.query_id, r.result_id FROM semantic_queries q
+               LEFT JOIN semantic_search_results r ON r.query_id=q.query_id
+               AND r.method='rerank' AND r.model_id=?
+               WHERE q.query=?""",
+            (model_id, query),
+        ).fetchone()
+
+    def capture_rerank(self, query: str, model_id: str) -> RerankSnapshot:
+        """Capture source and result generation without registering a query."""
+        clean, model = self._rerank_identity(query, model_id)
+        with self.project.database.connect() as con:
+            con.execute("BEGIN")
+            signature, count = self._rerank_source(con)
+            row = self._rerank_slot(con, clean, model)
+            revision = int(con.execute(
+                "SELECT result_revision FROM semantic_search_revisions WHERE singleton=1"
+            ).fetchone()[0])
+        return RerankSnapshot(
+            clean, model, int(row["query_id"]) if row else None,
+            int(row["result_id"]) if row and row["result_id"] is not None else None,
+            revision, signature, count,
+        )
+
+    def store_rerank(self, snapshot: RerankSnapshot, positions: Sequence[int],
+                     scores: Sequence[float], *, provenance: dict[str, Any]) -> int:
+        """Atomically publish complete sampled scores; never merge coverage.
+
+        Positions refer to canonical zero-based corpus positions, not unit IDs.
+        The caller must arbitrate cancellation before entering publication.
+        """
+        if any(not isinstance(p, Integral) or isinstance(p, bool) for p in positions):
+            raise ValueError("Reranking positions must be integers.")
+        indices = np.asarray(positions, dtype=np.int64)
+        values = np.asarray(scores, dtype=np.float64)
+        if (indices.ndim != 1 or values.ndim != 1 or indices.size != values.size
+                or not indices.size or not np.isfinite(values).all()
+                or np.any(indices < 0) or np.any(indices >= snapshot.unit_count)
+                or np.unique(indices).size != indices.size):
+            raise ValueError("Reranking scores or coverage are invalid or misaligned.")
+        if not isinstance(provenance, dict):
+            raise ValueError("Reranking provenance must be a mapping.")
+        metadata = json.dumps(provenance, allow_nan=False, sort_keys=True)
+        order = np.argsort(indices)
+        coverage_blob = zlib.compress(indices[order].astype("<i8", copy=False).tobytes())
+        scores_blob = zlib.compress(values[order].astype("<f8", copy=False).tobytes())
+        with self.project.database.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            if self._rerank_source(con) != (snapshot.signature, snapshot.unit_count):
+                raise ValueError("Reranking source changed during evaluation.")
+            row = self._rerank_slot(con, snapshot.query, snapshot.model_id)
+            qid = int(row["query_id"]) if row else None
+            rid = int(row["result_id"]) if row and row["result_id"] is not None else None
+            revision = int(con.execute(
+                "SELECT result_revision FROM semantic_search_revisions WHERE singleton=1"
+            ).fetchone()[0])
+            # For an absent slot, a conservative project-wide revision also
+            # detects a result created and deleted since the snapshot.
+            if (qid != snapshot.query_id or rid != snapshot.result_id
+                    or revision != snapshot.result_revision):
+                raise ValueError("Saved reranking changed or was deleted during evaluation.")
+            if qid is None:
+                qid = int(con.execute(
+                    "INSERT INTO semantic_queries(query, created_at, cosine_registered) "
+                    "VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 0)",
+                    (snapshot.query,),
+                ).lastrowid)
+            if rid is not None:
+                con.execute("DELETE FROM semantic_search_results WHERE result_id=?", (rid,))
+            return int(con.execute(
+                """INSERT INTO semantic_search_results
+                   (query_id, method, model_id, signature, unit_count, scores_blob,
+                    coverage_blob, scored_count, provenance_json, created_at)
+                   VALUES (?, 'rerank', ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))""",
+                (qid, snapshot.model_id, snapshot.signature, snapshot.unit_count, scores_blob,
+                 coverage_blob, int(indices.size), metadata),
+            ).lastrowid)
+
+    def rerank_results(self) -> list[dict[str, Any]]:
+        """List cached rerank metadata without reading score vectors or models."""
+        with self.project.database.connect() as con:
+            return [dict(row) for row in con.execute(
+                """SELECT r.result_id, r.query_id, q.query, r.method, r.model_id,
+                          r.scored_count, r.unit_count, r.created_at
+                   FROM semantic_search_results r JOIN semantic_queries q USING(query_id)
+                   WHERE r.method='rerank' ORDER BY r.created_at DESC, r.result_id DESC"""
+            )]
+
+    def find_rerank(self, query: str, model_id: str, *,
+                    expected_result_id: int | None = None) -> dict[str, Any] | None:
+        """Load a validated sparse snapshot without model initialization."""
+        clean, model = self._rerank_identity(query, model_id)
+        with self.project.database.connect() as con:
+            con.execute("BEGIN")
+            row = con.execute(
+                """SELECT r.*, q.query FROM semantic_search_results r
+                   JOIN semantic_queries q USING(query_id)
+                   WHERE r.method='rerank' AND q.query=? AND r.model_id=?
+                   AND (? IS NULL OR r.result_id=?)""",
+                (clean, model, expected_result_id, expected_result_id),
+            ).fetchone()
+            if row is None:
+                return None
+            signature, count = self._rerank_source(con)
+            if (signature, count) != (row["signature"], int(row["unit_count"])):
+                raise ValueError("Saved reranking is stale: atomic source changed.")
+            try:
+                positions = np.frombuffer(zlib.decompress(row["coverage_blob"]), dtype="<i8")
+                scores = np.frombuffer(zlib.decompress(row["scores_blob"]), dtype="<f8")
+                provenance = json.loads(row["provenance_json"])
+                json.dumps(provenance, allow_nan=False)
+            except (TypeError, ValueError, zlib.error) as error:
+                raise ValueError("Saved reranking scores or coverage are unreadable.") from error
+            if (not positions.size or positions.size != int(row["scored_count"])
+                    or scores.size != positions.size or not np.isfinite(scores).all()
+                    or positions[0] < 0 or positions[-1] >= count
+                    or np.any(positions[1:] <= positions[:-1]) or not isinstance(provenance, dict)):
+                raise ValueError("Saved reranking scores or coverage are corrupt or misaligned.")
+            return {
+                "method": "rerank", "query": clean, "model_id": model,
+                "query_id": int(row["query_id"]), "result_id": int(row["result_id"]),
+                "signature": signature, "unit_count": count,
+                "positions": positions.tolist(), "scores": scores.tolist(),
+                "provenance": provenance, "created_at": row["created_at"],
+            }
+
+    def delete_rerank(self, result_id: int) -> None:
+        """Delete only the selected result generation, not other models."""
+        with self.project.database.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT query_id FROM semantic_search_results WHERE method='rerank' AND result_id=?",
+                (int(result_id),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown saved reranking: {result_id}")
+            con.execute("DELETE FROM semantic_search_results WHERE result_id=?", (int(result_id),))
+            con.execute(
+                """DELETE FROM semantic_queries WHERE query_id=? AND cosine_registered=0
+                   AND NOT EXISTS (SELECT 1 FROM semantic_search_results WHERE query_id=?)""",
+                (row[0], row[0]),
+            )
+
+    def delete_cosine(self, query_id: int) -> None:
+        """Remove cosine caches for one query, preserving reranking results."""
+        with self.project.database.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            changed = con.execute(
+                "UPDATE semantic_queries SET cosine_registered=0 WHERE query_id=? AND cosine_registered=1",
+                (int(query_id),),
+            )
+            if changed.rowcount != 1:
+                raise KeyError(f"Unknown saved cosine query: {query_id}")
+            con.execute(
+                "DELETE FROM semantic_search_results WHERE query_id=? AND method='cosine'",
+                (int(query_id),),
+            )
+            con.execute(
+                """DELETE FROM semantic_queries WHERE query_id=?
+                   AND NOT EXISTS (SELECT 1 FROM semantic_search_results WHERE query_id=?)""",
+                (int(query_id), int(query_id)),
+            )
