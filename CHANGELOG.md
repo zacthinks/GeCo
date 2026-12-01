@@ -6,7 +6,30 @@ Notable user-facing changes to GeCo are recorded here. GeCo follows pre-1.0 vers
 
 No changes recorded after this release candidate.
 
-## [0.15.0] - Unreleased (preparing)
+## [0.16.0] - Unreleased (preparing)
+
+### Added
+
+- **Random forest classifiers** (#98): CPU-based sparse/dense probability models with configurable tree count, depth, leaf size, feature sampling, weights, seed and threshold; optional bounded CV.
+- **Decision tree stacking** (#99): learned aggregation of out-of-fold member probabilities, alongside logistic stacking and six fixed arithmetic rules; optional bounded meta-model tuning.
+- **Generic frozen predictors** (#99, #100): explicit structural aggregation kind in neutral format v1, fitted estimator execution independent of learned algorithm name, ordered source routing and class-aware probability validation.
+
+### Fixed
+
+- Preserve integer versus fractional feature-sampling configuration identity; retain fit provenance separately for disagreement acquisition and learned aggregation.
+- Reject margin-only members for probability committees and stale members for explicit learned fitting; preserve legitimate standalone margin predictions and valid retained stale committees.
+- Explain incompatible automatic-training members, keep invalid committees out of Apply, and extend frozen prediction coverage without unnecessary refits.
+
+### Compatibility and limits
+
+- Project schema 22 migrates schema 21 transactionally, retains IDs and relationships, and stores requested aggregation parameters without algorithm-specific SQL enums. Back up projects before upgrading; older GeCo cannot open schema 22.
+- New frozen exports retain format v1 and work with TeAL 0.14.0. Older readers may reject new aggregator kinds. Fitted assets require compatible estimator environments. OOF selection and model probabilities are exploratory, not independent validation or confirmed calibration.
+
+### Release notes
+
+- Tag only after the release-preparation PR is merged and its checks pass. The release workflow tests, builds, and checks a clean wheel installation.
+
+## [0.15.0] - 2026-11-24
 
 ### Added
 
@@ -26,7 +49,7 @@ No changes recorded after this release candidate.
 
 ### Release notes
 
-- Preparation only: verify exact-head CI, acceptance tests, a clean wheel install, build artifacts and the GitHub Release before publishing the `v0.15.0` tag.
+- Published as [v0.15.0](https://github.com/zacthinks/GeCo/releases/tag/v0.15.0) on November 24, 2026.
 
 ## [0.14.1] - 2026-11-21
 
