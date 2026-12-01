@@ -9,7 +9,7 @@ def test_semantic_loading_tracks_expensive_candidate_callback() -> None:
         / "src" / "geometric_coder" / "ui" / "app.py"
     ).read_text(encoding="utf-8")
     assert '"semantic-result-candidate": "data"' in app_source
-    assert '"rerank-run-status": "children"' in app_source
+    assert '"rerank-work-outcome": "data"' in app_source
     assert '"semantic-scores-store": "data"' not in app_source
     assert 'Output("semantic-result-candidate", "data")' in app_source
 

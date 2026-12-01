@@ -6,6 +6,7 @@ on:
     branches:
       - master
       - main
+      - integration/v0.17.0
     paths:
       - src/geometric_coder/project.py
       - src/geometric_coder/storage/database.py

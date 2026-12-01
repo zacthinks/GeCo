@@ -910,7 +910,7 @@ def create_app(
                 # long enough to need explicit feedback.
                 target_components={
                     "semantic-result-candidate": "data",
-                    "rerank-run-status": "children",
+                    "rerank-work-outcome": "data",
                     "view-refresh-store": "data",
                     "focus-refresh-store": "data",
                     "explore-code-status": "children",
@@ -2280,13 +2280,16 @@ def create_app(
     def show_rerank_custom(model):
         return {"display": "block"} if model == "custom" else {"display": "none"}
 
-    @app.callback(
-        Output("semantic-active-query", "data", allow_duplicate=True),
-        Output("topic-model-selector", "value", allow_duplicate=True),
-        Output("rerank-modal", "style", allow_duplicate=True),
-        Output("rerank-run-status", "children"),
+    app.clientside_callback(
+        """async function(click, query, model, custom, revision, size, allOptions) {
+            const no = window.dash_clientside.no_update;
+            if (!click || !query) return no;
+            const id = await window.gecoWorking.start();
+            if (!id) return no;
+            return {id, query, model, custom, revision, size, allOptions};
+        }""",
+        Output("rerank-work-request", "data"),
         Input("rerank-run", "n_clicks"),
-        Input("rerank-cancel", "n_clicks"),
         State("rerank-submitted-query", "data"),
         State("rerank-model", "value"),
         State("rerank-custom-model", "value"),
@@ -2295,24 +2298,70 @@ def create_app(
         State("rerank-all", "value"),
         prevent_initial_call=True,
     )
-    def run_rerank(_run, _cancel, query, model, custom, revision, size, all_options):
-        if callback_context.triggered_id == "rerank-cancel":
-            return no_update, no_update, {"display": "none"}, ""
-        if not query:
-            return no_update, no_update, no_update, "Submit a query first."
+
+    @app.callback(
+        Output("rerank-work-outcome", "data"),
+        Input("rerank-work-request", "data"),
+        prevent_initial_call=True,
+    )
+    def run_rerank(request):
+        if not request:
+            return no_update
         from geometric_coder.reranking import evaluate_rerank
+        from geometric_coder.ui.working import OperationCancelled, WorkingBusy
+        operation_id = request["id"]
         try:
-            evaluate_all = "all" in (all_options or [])
-            if not evaluate_all and (size is None or isinstance(size, bool) or int(size) != size):
-                raise ValueError("Enter a whole-number sample size.")
-            saved = evaluate_rerank(
-                project, query, custom if model == "custom" else model,
-                revision=revision, sample_size=None if evaluate_all else int(size),
-            )
+            with app._geco_working.operation(
+                operation_id, progress=True, cancellable=True, registered=True,
+            ) as operation:
+                evaluate_all = "all" in (request.get("allOptions") or [])
+                size = request.get("size")
+                if not evaluate_all and (
+                    size is None or isinstance(size, bool) or int(size) != size
+                ):
+                    raise ValueError("Enter a whole-number sample size.")
+                saved = evaluate_rerank(
+                    project, request["query"],
+                    request.get("custom") if request.get("model") == "custom" else request.get("model"),
+                    revision=request.get("revision"),
+                    sample_size=None if evaluate_all else int(size), operation=operation,
+                )
+        except OperationCancelled:
+            return {"id": operation_id, "status": "Reranking canceled. Previous results retained."}
+        except WorkingBusy as error:
+            return {"id": operation_id, "status": str(error)}
         except Exception as error:
-            return no_update, no_update, no_update, f"Reranking unavailable: {error}"
+            return {"id": operation_id, "status": f"Reranking unavailable: {error}"}
         selector = {key: saved[key] for key in ("method", "query", "model_id", "result_id")}
-        return selector, None, {"display": "none"}, ""
+        return {"id": operation_id, "selector": selector, "status": ""}
+
+    app.clientside_callback(
+        """function(outcome, request) {
+            const no = window.dash_clientside.no_update;
+            if (!outcome) return [no, no, no, no, no];
+            void window.gecoWorking.finish(outcome.id);
+            if (!request || outcome.id !== request.id) return [no, no, no, no, no];
+            if (!outcome.selector) return [no, no, no, outcome.status, outcome.id];
+            return [outcome.selector, null, {display: "none"}, "", outcome.id];
+        }""",
+        Output("semantic-active-query", "data", allow_duplicate=True),
+        Output("topic-model-selector", "value", allow_duplicate=True),
+        Output("rerank-modal", "style", allow_duplicate=True),
+        Output("rerank-run-status", "children", allow_duplicate=True),
+        Output("rerank-work-finish", "data"),
+        Input("rerank-work-outcome", "data"),
+        State("rerank-work-request", "data"),
+        prevent_initial_call=True,
+    )
+
+    @app.callback(
+        Output("rerank-modal", "style", allow_duplicate=True),
+        Output("rerank-run-status", "children", allow_duplicate=True),
+        Input("rerank-cancel", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def close_rerank_modal(click):
+        return {"display": "none"}, ""
 
     @app.callback(
         Output("semantic-result-candidate", "data"),
@@ -13844,6 +13893,9 @@ def _rerank_modal(project, *, html, dcc):
     ] + [{"label": "Custom Hugging Face model", "value": "custom"}]
     return html.Div([
         dcc.Store(id="rerank-submitted-query", data=None),
+        dcc.Store(id="rerank-work-request", data=None),
+        dcc.Store(id="rerank-work-outcome", data=None),
+        dcc.Store(id="rerank-work-finish", data=None),
         html.Div([
             html.H2("Reranking"),
             html.P(id="rerank-query-preview"),

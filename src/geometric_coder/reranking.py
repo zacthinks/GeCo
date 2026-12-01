@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import secrets
+from contextlib import nullcontext
 from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
@@ -57,13 +58,15 @@ def _load_model(model_id: str, revision: str | None, device: str):
 def evaluate_rerank(
     project: GeometricCoder, query: str, model_id: str, *,
     sample_size: int | None = None, revision: str | None = None,
-    batch_size: int = 8,
+    batch_size: int = 8, operation: Any = None,
 ) -> dict[str, Any]:
     """Score a fresh uniform sample, committing only after all pairs succeed.
 
     None means explicitly evaluate the complete atomic corpus. Positions are
     sorted for bounded indexed reads; the sample itself is without replacement.
     """
+    if operation is not None:
+        operation.checkpoint()
     model_id = model_identifier(model_id)
     query = str(query).strip()
     revision = str(revision).strip() if revision else None
@@ -81,9 +84,16 @@ def evaluate_rerank(
     positions = (np.arange(count, dtype=np.int64) if size == count else
                  np.sort(np.random.default_rng(seed).choice(count, size=size, replace=False)))
     device = current_device() or resolve_device()
+    if operation is not None:
+        operation.report(f"Initializing {model_id} on {device}"[:200])
     model, resolved = _load_model(model_id, revision, device)
+    if operation is not None:
+        operation.checkpoint()
+        operation.report("Scoring observations", 0, int(size), "observations")
     scores = np.empty(size, dtype=np.float64)
     for start in range(0, size, batch_size):
+        if operation is not None:
+            operation.checkpoint()
         stop = min(start + batch_size, size)
         rows = project.database.unit_rows_at_positions(positions[start:stop].tolist())
         pairs = [(query, row["text"]) for row in rows]
@@ -96,6 +106,8 @@ def evaluate_rerank(
         if values.shape != (len(pairs),) or not np.isfinite(values).all():
             raise ValueError("Reranker must return one finite relevance score per pair.")
         scores[start:stop] = values
+        if operation is not None:
+            operation.report("Scoring observations", int(stop), int(size), "observations")
     activation = getattr(model, "activation_fn", None)
     provenance = {
         "seed": seed, "selection": "all" if size == count else "uniform_without_replacement",
@@ -107,7 +119,10 @@ def evaluate_rerank(
         "activation": type(activation).__name__ if activation is not None else None,
         "text_policy": "atomic_text_only", "batch_size": int(batch_size),
     }
-    rid = cache.store_rerank(snapshot, positions, scores, provenance=provenance)
+    if operation is not None:
+        operation.report("Saving reranking result")
+    with operation.commit() if operation is not None else nullcontext():
+        rid = cache.store_rerank(snapshot, positions, scores, provenance=provenance)
     saved = cache.find_rerank(query, model_id, expected_result_id=rid)
     if saved is None:
         raise ValueError("Reranking was replaced or deleted after evaluation.")
