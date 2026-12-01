@@ -362,9 +362,19 @@ class SavedSemanticSearches:
                 "method": "rerank", "query": clean, "model_id": model,
                 "query_id": int(row["query_id"]), "result_id": int(row["result_id"]),
                 "signature": signature, "unit_count": count,
+                "source_revision": int(con.execute("SELECT source_revision FROM semantic_search_revisions WHERE singleton=1").fetchone()[0]),
                 "positions": positions.tolist(), "scores": scores.tolist(),
                 "provenance": provenance, "created_at": row["created_at"],
             }
+
+    def rerank_is_current(self, result_id: int, source_revision: int) -> bool:
+        """Cheap cache-hit guard; replacement allocates a new result ID."""
+        with self.project.database.connect() as con:
+            return con.execute(
+                """SELECT 1 FROM semantic_search_results, semantic_search_revisions
+                   WHERE result_id=? AND method='rerank' AND singleton=1
+                   AND source_revision=?""", (result_id, source_revision),
+            ).fetchone() is not None
 
     def delete_rerank(self, result_id: int) -> None:
         """Delete only the selected result generation, not other models."""

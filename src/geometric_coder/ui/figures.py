@@ -48,6 +48,7 @@ def build_geometry_figure(
     seen_unit_ids: Collection[int] = (),
     focal_unit_id: int | None = None,
     semantic_scores: Sequence[float] | None = None,
+    semantic_method: str = "cosine",
     topic_colors: Sequence[str] | None = None,
     geometry_name: str = "Geometry",
     view_name: str = "View",
@@ -144,7 +145,12 @@ def build_geometry_figure(
         )
 
     filtered_positions = np.flatnonzero(~eligible_array)
-    active_positions = np.flatnonzero(eligible_array)
+    unscored_positions = (np.flatnonzero(eligible_array & ~np.isfinite(semantic))
+                          if semantic is not None and semantic_method == "rerank"
+                          else np.empty(0, dtype=int))
+    active_positions = (np.flatnonzero(eligible_array & np.isfinite(semantic))
+                        if semantic is not None and semantic_method == "rerank"
+                        else np.flatnonzero(eligible_array))
     add_base_points(
         filtered_positions,
         name=EXPLORE_TRACE_NAMES[EXPLORE_FILTERED_TRACE_INDEX],
@@ -211,6 +217,13 @@ def build_geometry_figure(
         size=11.5,
     )
 
+    if semantic is not None and semantic_method == "rerank":
+        add_base_points(unscored_positions, name="Unscored", fill="#111111",
+                        opacity=0.9, outline="#111111", outline_width=0.55)
+        for trace in figure.data[:-1]:
+            trace.showlegend = False
+        figure.data[-1].showlegend = True
+
     # Apply one shared semantic colorscale and show one conventional Plotly
     # colorbar on the base eligible trace. Navigation overlays stay colorless.
     if semantic is not None:
@@ -230,7 +243,7 @@ def build_geometry_figure(
         if active_positions.size:
             color_mid = (color_min + color_max) / 2.0
             trace.marker.colorbar = {
-                "title": {"text": "Cosine similarity", "side": "right"},
+                "title": {"text": "Reranking score" if semantic_method == "rerank" else "Cosine similarity", "side": "right"},
                 "tickmode": "array",
                 "tickvals": [color_min, color_mid, color_max],
                 "ticktext": [
@@ -256,7 +269,7 @@ def build_geometry_figure(
         clickmode="event",
         dragmode="zoom",
         uirevision=uirevision or f"{geometry_name}:{view_name}:{page_label or ''}",
-        showlegend=False,
+        showlegend=semantic is not None and semantic_method == "rerank",
         xaxis={"visible": False, "showgrid": False, "zeroline": False},
         yaxis={"visible": False, "showgrid": False, "zeroline": False, "scaleanchor": "x"},
     )
