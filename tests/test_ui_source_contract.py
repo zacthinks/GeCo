@@ -9,6 +9,7 @@ def test_semantic_loading_tracks_expensive_candidate_callback() -> None:
         / "src" / "geometric_coder" / "ui" / "app.py"
     ).read_text(encoding="utf-8")
     assert '"semantic-result-candidate": "data"' in app_source
+    assert '"rerank-run-status": "children"' in app_source
     assert '"semantic-scores-store": "data"' not in app_source
     assert 'Output("semantic-result-candidate", "data")' in app_source
 
@@ -21,7 +22,7 @@ def test_empty_semantic_update_does_not_cancel_topic_coloring() -> None:
     # The semantic candidate callback can complete after the Topic Model has
     # activated its coloring and cleared the previously active query.
     # A blank-query callback must not write "plain" over "dominant"/"intensity".
-    assert 'function(candidate, query, geometryId, currentColorMode)' in app_source
+    assert 'function(candidate, query, geometryId, currentColorMode, currentScores)' in app_source
     assert 'currentColorMode === "semantic" ? "plain" : no' in app_source
     assert 'State("topic-color-mode", "data")' in app_source
 
@@ -754,8 +755,8 @@ def test_explanatory_tooltips_disable_cursor_and_avoid_viewport_top_clipping() -
     assert ".geco-tooltip-disabled .geco-tooltip { cursor: inherit; }" in css
     assert "top: calc(100% + 7px);" in css
     assert "bottom: calc(100% + 7px);" not in css
-    assert "Calculate similarity between search text and other units using the selected geometry." in app
-    assert "Requires support for new translations." in app
+    assert "Cosine similarity requires a geometry supporting new translations." in app
+    assert "Reranking scores query-document pairs independently of geometry." in app
 
 
 def test_develop_prediction_geometry_has_explicit_score_type_toggle() -> None:

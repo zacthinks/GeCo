@@ -8708,7 +8708,7 @@ def _explore_layout(
                     ),
                     html.Div(
                         [
-                            html.H3(_tooltip_label(html, "Semantic search", "Compare query and observations using geometry cosine similarity or a local reranking model."), className="control-block-title"),
+                            html.H3(_tooltip_label(html, "Semantic search", "Cosine similarity requires a geometry supporting new translations. Reranking scores query-document pairs independently of geometry."), className="control-block-title"),
                             html.Div(
                                 [
                                     html.Div(
