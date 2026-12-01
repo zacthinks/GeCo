@@ -10,10 +10,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from sklearn.metrics import log_loss
 from sklearn.model_selection import StratifiedKFold
 
-from geometric_coder.classifiers import fit_classifier
+from geometric_coder.classifiers import fit_classifier, normalize_hyperparameters
+from geometric_coder.configuration import configurations_equal
 from geometric_coder.geometry.base import Matrix
+from geometric_coder.probability import estimator_probabilities as estimator_probabilities
 
 
 @dataclass(frozen=True)
@@ -112,3 +115,110 @@ def out_of_fold_probabilities(
     if not np.isfinite(result).all():
         raise RuntimeError("OOF stacking did not score every eligible observation and member.")
     return result
+
+
+# This catalog governs authoring/training only. Frozen inference does not
+# need to know which algorithm trained a compatible probability estimator.
+FIXED_COMMITTEE_AGGREGATIONS = frozenset({
+    "mean", "median", "minimum", "maximum", "harmonic_mean", "geometric_mean",
+})
+
+
+@dataclass(frozen=True)
+class LearnedAggregation:
+    label: str
+    algorithm: str
+    defaults: Mapping[str, Any]
+    configurable: tuple[str, ...] = ()
+    tuning_grid: tuple[tuple[int, int], ...] = ()
+
+
+LEARNED_AGGREGATIONS = {
+    "logistic_stack": LearnedAggregation(
+        "Logistic stacking", "logistic_l2", {"regularization": 1.0},
+    ),
+    "decision_tree_stack": LearnedAggregation(
+        "Decision tree stacking", "decision_tree",
+        {"max_depth": 3, "min_samples_leaf": 2, "class_weight": None,
+         "random_state": 0, "threshold": 0.5},
+        configurable=("max_depth", "min_samples_leaf", "class_weight"),
+        tuning_grid=tuple((depth, leaf) for depth in (2, 3, 5) for leaf in (1, 2, 4)),
+    ),
+}
+TRAINABLE_COMMITTEE_AGGREGATIONS = frozenset(LEARNED_AGGREGATIONS)
+COMMITTEE_AGGREGATIONS = FIXED_COMMITTEE_AGGREGATIONS | TRAINABLE_COMMITTEE_AGGREGATIONS
+
+
+def normalize_aggregation_hyperparameters(
+    aggregation: str, requested: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    values = dict(requested or {})
+    if aggregation in FIXED_COMMITTEE_AGGREGATIONS:
+        if values:
+            raise ValueError("Arithmetic aggregations do not have hyperparameters.")
+        return {}
+    try:
+        choice = LEARNED_AGGREGATIONS[aggregation]
+    except KeyError as error:
+        raise ValueError(f"Unknown classifier-committee aggregation: {aggregation!r}") from error
+    # A complete normalized configuration may be read back from persistence;
+    # immutable parameters must still match the registered defaults.
+    defaults = normalize_hyperparameters(choice.algorithm, dict(choice.defaults))
+    if set(values) - set(defaults):
+        raise ValueError("Unsupported committee aggregation hyperparameters.")
+    for key, value in values.items():
+        if key not in choice.configurable and value != defaults[key]:
+            raise ValueError(f"Committee aggregation parameter {key!r} is fixed.")
+    return normalize_hyperparameters(choice.algorithm, {**defaults, **values})
+
+
+def committee_snapshot_matches(stored: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    """Compare the requested procedure, not its fitted selection diagnostics."""
+    def normalized(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        value = dict(snapshot)
+        value.pop("aggregation_fit", None)
+        aggregation = str(value.get("aggregation", ""))
+        if "aggregation_hyperparameters" in value or aggregation == "logistic_stack":
+            value["aggregation_hyperparameters"] = normalize_aggregation_hyperparameters(
+                aggregation, value.get("aggregation_hyperparameters")
+            )
+        return value
+    return configurations_equal(normalized(stored), normalized(current))
+
+
+def select_aggregation_hyperparameters(
+    aggregation: str, requested: Mapping[str, Any], matrix: np.ndarray,
+    labels: np.ndarray, *, tune: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Bounded, heuristic meta-model CV using the already-built OOF matrix."""
+    choice = LEARNED_AGGREGATIONS[aggregation]
+    anchor = normalize_aggregation_hyperparameters(aggregation, requested)
+    if not tune or not choice.tuning_grid:
+        return anchor, {"method": "fixed", "reason": "tuning_disabled" if not tune else "not_tunable"}
+    folds = min(5, int(np.bincount(labels, minlength=2).min()))
+    if folds < 2:
+        return anchor, {"method": "fixed", "reason": "insufficient_classes"}
+    candidates = [anchor]
+    for depth, leaf in choice.tuning_grid:
+        candidate = {**anchor, "max_depth": depth, "min_samples_leaf": leaf}
+        if not any(configurations_equal(candidate, previous) for previous in candidates):
+            candidates.append(candidate)
+    splits = list(StratifiedKFold(n_splits=folds, shuffle=True, random_state=0).split(matrix, labels))
+    results = []
+    for candidate in candidates:
+        losses = []
+        for train, held in splits:
+            fitted = fit_classifier(
+                algorithm=choice.algorithm, hyperparameters=candidate,
+                training_matrix=matrix[train], labels=labels[train],
+                scoring_matrix=matrix[held],
+            )
+            probabilities = fitted.outputs.probabilities
+            if probabilities is None:
+                raise ValueError("Learned aggregation requires probability output.")
+            losses.append(float(log_loss(labels[held], probabilities, labels=[0, 1])))
+        results.append({"hyperparameters": candidate, "mean_log_loss": float(np.mean(losses))})
+    # Stable ties favor the saved/requested configuration.
+    selected = min(results, key=lambda row: row["mean_log_loss"])["hyperparameters"]
+    return dict(selected), {"method": "oof_matrix_cv", "metric": "log_loss",
+                            "folds": folds, "seed": 0, "results": results}
