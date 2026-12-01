@@ -98,11 +98,13 @@ def test_working_overlay_browser(tmp_path):
         return "done"
 
     mode = "legacy"
-    with GeCoServer(app, host="127.0.0.1", port=0) as server:
+    with GeCoServer(app, host="127.0.0.1", port=0).start() as server:
         with playwright.sync_playwright() as runner:
             browser = runner.chromium.launch(headless=True)
             page = browser.new_page(viewport={"width": 1440, "height": 1000},
                                     reduced_motion="reduce")
+            page.set_default_timeout(10000)
+            page.set_default_navigation_timeout(10000)
             overlay = page.locator(".geco-working-overlay")
             abort = page.locator(".geco-working-abort")
             bar = page.locator(".geco-working-progress")
@@ -110,6 +112,7 @@ def test_working_overlay_browser(tmp_path):
                 page.goto(server.url)
                 page.locator("#working-test-run").wait_for(state="visible")
                 for choice in ("legacy", "progress", "cancel", "both", "fast", "error"):
+                    print(f"Working overlay case: {choice}", flush=True)
                     release.clear()
                     checkpoint_gate.clear()
                     computation_started.clear()

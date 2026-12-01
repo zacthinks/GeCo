@@ -38,4 +38,5 @@ jobs:
         run: uv run --with playwright playwright install chromium
 
       - name: Working-overlay browser acceptance
-        run: uv run --with playwright pytest -q -rs tests/test_working_browser.py
+        timeout-minutes: 4
+        run: uv run --with playwright pytest -q -rs -s tests/test_working_browser.py
