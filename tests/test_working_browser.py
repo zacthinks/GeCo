@@ -30,7 +30,7 @@ def test_working_overlay_browser(tmp_path):
     loading.children.append(html.Div([
         dcc.RadioItems(id="working-test-mode", options=[
             {"label": mode, "value": mode}
-            for mode in ("legacy", "progress", "cancel", "both", "fast", "error")
+            for mode in ("legacy", "progress", "cancel", "both", "commit", "fast", "error")
         ], value="legacy", inline=True),
         html.Button("Run fixture", id="working-test-run"),
         html.Button("Other action", id="working-test-other"),
@@ -51,18 +51,20 @@ def test_working_overlay_browser(tmp_path):
     release = threading.Event()
     computation_started = threading.Event()
     checkpoint_gate = threading.Event()
+    commit_gate = threading.Event()
+    commit_started = threading.Event()
     published = []
     ids = []
 
     def work(operation=None):
         assert current_device() == "cpu"
-        if operation is not None and mode in ("progress", "both"):
+        if operation is not None and mode in ("progress", "both", "commit"):
             operation.report("Computing", 0, 2, "batches")
         # Actual repeatedly executed native CPU kernels until the browser releases
         # the gate. Timeout prevents a stranded fixture on assertion failure.
         deadline = monotonic() + 20
         hashlib.pbkdf2_hmac("sha256", b"fixture", b"salt", 100000)
-        if operation is not None and mode in ("progress", "both"):
+        if operation is not None and mode in ("progress", "both", "commit"):
             operation.report("Computing", 1, 2, "batches")
         computation_started.set()
         while not release.is_set():
@@ -70,7 +72,7 @@ def test_working_overlay_browser(tmp_path):
                 operation.checkpoint()
             assert monotonic() < deadline
             hashlib.pbkdf2_hmac("sha256", b"fixture", b"salt", 100000)
-        if operation is not None and mode in ("progress", "both"):
+        if operation is not None and mode in ("progress", "both", "commit"):
             operation.report("Computing", 2, 2, "batches")
 
     @app.callback(Output("working-test-result", "children"),
@@ -84,14 +86,17 @@ def test_working_overlay_browser(tmp_path):
             return f"{request['click']}:done"
         try:
             with app._geco_working.operation(
-                request["id"], progress=mode in ("progress", "both"),
-                cancellable=mode in ("cancel", "both"), registered=True,
+                request["id"], progress=mode in ("progress", "both", "commit"),
+                cancellable=mode in ("cancel", "both", "commit"), registered=True,
             ) as operation:
                 if mode == "error":
                     raise ValueError("controlled failure")
                 if mode != "fast":
                     work(operation)
                 with operation.commit():
+                    if mode == "commit":
+                        commit_started.set()
+                        assert commit_gate.wait(10)
                     published.append(request["id"])
         except OperationCancelled:
             return f"{request['click']}:canceled"
@@ -116,11 +121,33 @@ def test_working_overlay_browser(tmp_path):
                 page.goto(server.url)
                 page.locator("#working-test-run").wait_for(state="visible")
                 overlay.wait_for(state="hidden")
-                for click, choice in enumerate(("legacy", "progress", "cancel", "both", "fast", "error"), 1):
+                # Two starts during the registration round trip must mint only
+                # one ticket. Exercise real Loading visibility transitions before
+                # admission, then correlate cleanup with the unused ticket ID.
+                ticket, duplicate = page.evaluate(
+                    "async () => Promise.all([gecoWorking.start(), gecoWorking.start()])"
+                )
+                assert ticket and duplicate is None
+                assert app._geco_working.status(ticket)["state"] == "pending"
+                page.evaluate("dash_clientside.set_props('global-working-indicator', {display: 'show'})")
+                playwright.expect(page.locator(".geco-working-stage")).to_contain_text("Waiting")
+                page.evaluate("dash_clientside.set_props('global-working-indicator', {display: 'hide'})")
+                overlay.wait_for(state="hidden")
+                assert page.evaluate("async () => await gecoWorking.start()") is None
+                assert app._geco_working.status(ticket)["state"] == "pending"
+                page.evaluate("(id) => gecoWorking.finish(id)", ticket)
+                assert app._geco_working.status(ticket)["state"] == "rejected"
+                page.wait_for_function("!gecoWorking.busy")
+                page.evaluate("dash_clientside.set_props('global-working-indicator', {display: 'auto'})")
+
+                for click, choice in enumerate(("legacy", "progress", "cancel", "both", "commit", "fast", "error"), 1):
                     print(f"Working overlay case: {choice}", flush=True)
                     release.clear()
                     checkpoint_gate.clear()
                     computation_started.clear()
+                    commit_gate.clear()
+                    commit_started.clear()
+                    page.wait_for_function("!gecoWorking.busy")
                     page.locator("#working-test-mode").get_by_text(choice, exact=True).click()
                     page.locator("#working-test-run").click()
                     if choice in ("fast", "error"):
@@ -134,17 +161,28 @@ def test_working_overlay_browser(tmp_path):
                     assert page.locator(".geco-working-gecko").evaluate(
                         "(node) => getComputedStyle(node).animationName"
                     ) == "none"
-                    if choice in ("progress", "both"):
+                    if choice in ("progress", "both", "commit"):
                         playwright.expect(bar).to_be_visible()
                         playwright.expect(bar).to_have_attribute("value", "1")
                     else:
                         playwright.expect(bar).not_to_be_visible()
-                    if choice in ("cancel", "both"):
+                    if choice in ("cancel", "both", "commit"):
                         playwright.expect(abort).to_be_visible()
                         # The guarded start must not replace the admitted identity.
                         assert page.evaluate("async () => await window.gecoWorking.start()") is None
                         assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "running"
                         held = []
+                        stale = []
+                        status_pattern = f"**/_geco/working/{ids[-1]}"
+                        if choice == "both":
+                            # Capture a running snapshot before Abort, but hold
+                            # delivery until the server has accepted cancellation.
+                            def hold_status(route):
+                                stale.append((route, route.fetch().json()))
+                            page.route(status_pattern, hold_status, times=1)
+                            with page.expect_request(status_pattern):
+                                pass
+                            assert stale and stale[0][1]["state"] == "running"
                         pattern = "**/_geco/working/*/abort"
                         page.route(pattern, lambda route: held.append(route))
                         assert page.locator("#working-test-other").evaluate(
@@ -152,30 +190,47 @@ def test_working_overlay_browser(tmp_path):
                         )
                         page.keyboard.press("Tab")
                         playwright.expect(abort).to_be_focused()
-                        page.keyboard.press("Enter")
+                        with page.expect_request(pattern):
+                            page.keyboard.press("Enter")
                         playwright.expect(page.locator(".geco-working-stage")).to_contain_text(
                             "awaiting confirmation"
                         )
                         playwright.expect(abort).to_be_disabled()
                         assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "running"
-                        # Reject before server acceptance, or lose an accepted response.
                         assert len(held) == 1
-                        if choice == "both":
-                            assert app._geco_working.abort(ids[-1])["state"] == "stopping"
-                        held[0].abort()
-                        page.unroute(pattern)
-                        if choice == "cancel":
-                            playwright.expect(page.locator(".geco-working-stage")).to_contain_text(
-                                "Cancellation not confirmed"
-                            )
-                            playwright.expect(abort).to_have_text("Retry Abort")
-                            abort.click()
-                        playwright.expect(page.locator(".geco-working-stage")).to_contain_text("Stopping")
-                        playwright.expect(abort).to_be_disabled()
-                        playwright.expect(overlay).to_be_visible()
-                        assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "stopping"
-                        checkpoint_gate.set()
-                        expected = "canceled"
+                        if choice == "commit":
+                            # Commit wins while the Abort request is still in flight.
+                            release.set()
+                            assert commit_started.wait(5)
+                            held[0].continue_()
+                            page.unroute(pattern)
+                            playwright.expect(page.locator(".geco-working-stage")).to_contain_text("Finishing")
+                            playwright.expect(abort).to_be_disabled()
+                            assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "committing"
+                            commit_gate.set()
+                            expected = "done"
+                        else:
+                            if choice == "both":
+                                # The POST really reaches the server; only its
+                                # response is lost. Deliver the stale GET afterward.
+                                response = held[0].fetch()
+                                assert response.json()["state"] == "stopping"
+                            held[0].abort()
+                            page.unroute(pattern)
+                            if choice == "cancel":
+                                playwright.expect(page.locator(".geco-working-stage")).to_contain_text(
+                                    "Cancellation not confirmed"
+                                )
+                                playwright.expect(abort).to_have_text("Retry Abort")
+                                abort.click()
+                            else:
+                                stale[0][0].fulfill(json=stale[0][1])
+                            playwright.expect(page.locator(".geco-working-stage")).to_contain_text("Stopping")
+                            playwright.expect(abort).to_be_disabled()
+                            playwright.expect(overlay).to_be_visible()
+                            assert app._geco_working.status(ids[-1], heartbeat=False)["state"] == "stopping"
+                            checkpoint_gate.set()
+                            expected = "canceled"
                     else:
                         playwright.expect(abort).not_to_be_visible()
                         release.set()
@@ -194,6 +249,16 @@ def test_working_overlay_browser(tmp_path):
                     assert not page.locator("#working-test-other").evaluate(
                         "(node) => Boolean(node.closest('[inert]'))"
                     )
+                page.wait_for_function("!gecoWorking.busy")
+                # Busy admission must reject this ticket, not the actual owner.
+                foreign_id = "f" * 32
+                with app._geco_working.operation(foreign_id):
+                    page.locator("#working-test-mode").get_by_text("both", exact=True).click()
+                    page.locator("#working-test-run").click()
+                    playwright.expect(page.locator("#working-test-result")).to_have_text(f"{click + 1}:busy")
+                    assert app._geco_working.status(foreign_id)["state"] == "running"
+                    assert app._geco_working.status(ids[-1])["state"] == "rejected"
+                    page.wait_for_function("!gecoWorking.busy")
                 # Depart during cancellable computation, then check the server outcome.
                 release.clear()
                 checkpoint_gate.clear()
@@ -215,6 +280,7 @@ def test_working_overlay_browser(tmp_path):
                     threading.Event().wait(0.02)
                 assert departed_id not in published
             finally:
+                commit_gate.set()
                 checkpoint_gate.set()
                 release.set()
                 browser.close()

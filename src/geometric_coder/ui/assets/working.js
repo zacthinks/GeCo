@@ -34,7 +34,7 @@
     if (visibleOverlay !== overlay) {
       restore();
       visibleOverlay = overlay;
-      oldFocus = active.focus && active.focus.isConnected ? active.focus : document.activeElement;
+      oldFocus = active.focus;
       overlay.tabIndex = -1;
       overlay.setAttribute("role", "dialog");
       overlay.setAttribute("aria-modal", "true");
@@ -78,10 +78,15 @@
     return root;
   }
 
-  function render() {
+  function visibleLoader() {
     const overlay = document.querySelector(".geco-working-overlay");
-    const visible = overlay && overlay.getClientRects().length &&
-      getComputedStyle(overlay).visibility !== "hidden";
+    return overlay && overlay.getClientRects().length &&
+      getComputedStyle(overlay).visibility !== "hidden" ? overlay : null;
+  }
+
+  function render() {
+    const overlay = visibleLoader();
+    const visible = Boolean(overlay);
     if (!visible || !active || !active.snapshot) {
       restore();
       if (overlay) {
@@ -139,6 +144,14 @@
   function acceptSnapshot(task, snapshot) {
     if (active !== task || !snapshot || snapshot.id !== task.id ||
         !["pending", "running", "stopping", "committing", ...terminal].includes(snapshot.state)) return false;
+    const previous = task.snapshot?.state;
+    // Delayed responses must not regress an acknowledged state.
+    if (previous && (
+        (terminal.has(previous) && previous !== snapshot.state) ||
+        (previous !== "pending" && snapshot.state === "pending") ||
+        (["stopping", "committing"].includes(previous) &&
+          ["running", "stopping", "committing"].includes(snapshot.state) &&
+          previous !== snapshot.state))) return false;
     task.snapshot = snapshot;
     if (snapshot.state !== "running") task.unconfirmed = false;
     return true;
@@ -148,7 +161,7 @@
     if (active === task && task.snapshot && terminal.has(task.snapshot.state)) {
       // The operation is terminal, not necessarily the Dash callback. The
       // original Loading component still owns the viewport until its response.
-      if (!document.querySelector(".geco-working-overlay")?.getClientRects().length) {
+      if (!visibleLoader()) {
         active = null;
         render();
       }
@@ -206,9 +219,9 @@
         if (active === task && !task.aborting && generation === task.generation) {
           acceptSnapshot(task, snapshot);
         }
-      } else if (response.status === 404) {
-        // A previously registered ticket is no longer known to this server.
-        // Admission requires the ticket; it cannot begin late or be live.
+      } else if (response.status === 404 && task.snapshot?.state === "pending") {
+        // A registered but unused ticket has been retired/evicted. It cannot
+        // be admitted later. Do not release an admitted ID on a transient 404.
         active = null;
       }
     } catch (_) {
@@ -221,12 +234,13 @@
   }
 
   window.gecoWorking = {
+    get busy() {
+      if (active) releaseTerminal(active);
+      return Boolean(active);
+    },
     async start() {
       // Guard before awaiting registration, including the 450ms loader delay.
-      if (active) {
-        releaseTerminal(active);
-        if (active) return null;
-      }
+      if (window.gecoWorking.busy) return null;
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const id = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
       const task = {id, snapshot: null, registered: false, polling: false,
@@ -255,15 +269,17 @@
       const task = active;
       if (!task || task.id !== id || !task.registered) return;
       if (task.snapshot && terminal.has(task.snapshot.state)) { releaseTerminal(task); return; }
-      task.generation++;
+      const generation = ++task.generation;
       try {
         const response = await fetch(path(id) + "/discard", {
           method: "POST", credentials: "same-origin", cache: "no-store",
           signal: AbortSignal.timeout(5000)
         });
-        if (active !== task) return;
-        if (response.ok) acceptSnapshot(task, await response.json());
-        else if (response.status === 404) active = null;
+        if (active !== task || generation !== task.generation) return;
+        if (response.ok) {
+          const snapshot = await response.json();
+          if (generation === task.generation) acceptSnapshot(task, snapshot);
+        } else if (response.status === 404 && task.snapshot?.state === "pending") active = null;
       } catch (_) {
         // Polling / ticket expiry still recovers from an absent response.
       } finally {

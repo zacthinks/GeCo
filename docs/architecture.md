@@ -124,7 +124,8 @@ For a user-initiated operation, a clientside callback calls
 `await window.gecoWorking.start()` and stores the returned opaque ID with the captured
 request parameters in an in-memory Store. If it returns null, return
 `window.dash_clientside.no_update` for the request (duplicate start or registration
-failure); the caller may report that no new operation was submitted. Use an async
+failure); the caller may report that no new operation was submitted. The read-only
+`window.gecoWorking.busy` flag is available for guarded controls. Use an async
 clientside callback. A lightweight server registration is an admission ticket, not
 a queue: a pending ticket is valid for 60 seconds and must be consumed by the
 callback. No overlay transition or pre-admission status poll releases an active
