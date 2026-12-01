@@ -26,6 +26,7 @@ class GeCoServer:
             ) from exc
         self._host = host
         self._execution_device = getattr(app, "_geco_execution_device", None)
+        self._working = getattr(app, "_geco_working", None)
         self._thread = threading.Thread(
             target=self._http.serve_forever,
             name=f"geco-server-{self._http.server_port}",
@@ -74,6 +75,8 @@ class GeCoServer:
                 return
             self._closed = True
         try:
+            if self._working is not None:
+                self._working.close()
             self._http.shutdown()
             self._http.server_close()
             if self._thread.is_alive() and threading.current_thread() is not self._thread:
