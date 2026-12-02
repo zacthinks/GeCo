@@ -249,6 +249,10 @@
       if (active) releaseTerminal(active);
       return Boolean(active);
     },
+    owns(id) {
+      if (active) releaseTerminal(active);
+      return Boolean(id && active && active.id === id);
+    },
     async start() {
       // Guard before awaiting registration, including the 450ms loader delay.
       if (window.gecoWorking.busy) return null;

@@ -1,6 +1,7 @@
 """Real Explore and Apply consumers: Abort before publication, then retry."""
 from __future__ import annotations
 
+import json
 import threading
 
 import pytest
@@ -10,6 +11,7 @@ from test_working_consumers import project_fixture, trained_fixture
 
 def test_existing_operations_browser(tmp_path, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
+    from dash import Input, Output, html
     from geometric_coder import project as project_module
     from geometric_coder.ui.app import create_app
     from geometric_coder.ui.server import GeCoServer
@@ -38,6 +40,13 @@ def test_existing_operations_browser(tmp_path, monkeypatch):
     monkeypatch.setattr(project, "transform_query", hold(project.transform_query))
     monkeypatch.setattr(project_module, "build_apply_proposals", hold(project_module.build_apply_proposals))
     app = create_app(project, device="cpu")
+    # Observe actual candidate and committed stores without renderer internals.
+    app.layout.children[0].children.append(html.Pre(id="cosine-test-probe", style={"display": "none"}))
+    app.clientside_callback(
+        """function(candidate, scores) { return JSON.stringify({candidate, scores}); }""",
+        Output("cosine-test-probe", "children"),
+        Input("semantic-result-candidate", "data"), Input("semantic-scores-store", "data"),
+    )
     with GeCoServer(app, host="127.0.0.1", port=0).start() as server:
         with playwright.sync_playwright() as runner:
             browser = runner.chromium.launch(headless=True)
@@ -98,6 +107,100 @@ def test_existing_operations_browser(tmp_path, monkeypatch):
                 idle()
                 assert project.saved_semantic_searches.find("clear", gid) is not None
 
+                # Gate the first real registration response at fetch, then
+                # supersede the pending ticket before Dash dispatches it.
+                cache = project.saved_semantic_searches
+                cache.register("excellent")
+                cache.register("weak")
+                page.evaluate("""() => {
+                    window.cosineRegistrationIds = [];
+                    window.cosineOriginalFetch = window.fetch;
+                    window.fetch = async (...args) => {
+                        const response = await window.cosineOriginalFetch(...args);
+                        const url = String(args[0]);
+                        if (url.includes('/_geco/working/') && url.endsWith('/register')) {
+                            window.cosineRegistrationIds.push(url.split('/').at(-2));
+                            if (window.cosineRegistrationIds.length === 1)
+                                await new Promise(resolve => { window.releaseCosineRegistration = resolve; });
+                        }
+                        return response;
+                    };
+                }""")
+
+                def select(query):
+                    page.evaluate("(query) => dash_clientside.set_props('semantic-active-query', {data: query})", query)
+
+                def resolved(query, previous_token=None):
+                    page.wait_for_function("""([query, previousToken]) => {
+                        const probe = JSON.parse(document.querySelector('#cosine-test-probe').textContent || '{}');
+                        return probe.scores?.query === query && probe.scores?.token &&
+                            probe.scores.token !== previousToken &&
+                            probe.candidate?.token === probe.scores.token;
+                    }""", arg=[query, previous_token])
+                    return json.loads(page.locator("#cosine-test-probe").text_content())
+
+                select("excellent")
+                page.wait_for_function("typeof window.releaseCosineRegistration === 'function'")
+                old_generation = page.evaluate("window.gecoCosineRequestGeneration")
+                select("weak")
+                page.wait_for_function("(old) => window.gecoCosineRequestGeneration > old", arg=old_generation)
+                assert len(page.evaluate("window.cosineRegistrationIds")) == 1
+                page.evaluate("window.releaseCosineRegistration()")
+                first = resolved("weak")
+                idle()
+                ids = page.evaluate("window.cosineRegistrationIds")
+                assert len(ids) == 2
+                assert app._geco_working.status(ids[0])["state"] == "rejected"
+                assert app._geco_working.status(ids[1])["state"] == "succeeded"
+                assert cache.find("excellent", gid) is None
+                assert cache.find("weak", gid) is not None
+                page.evaluate("window.fetch = window.cosineOriginalFetch")
+
+                # Cache-first reuse and a genuine stale candidate for the same
+                # query and geometry after an intervening different selection.
+                original_transform = project.transform_query
+
+                def forbidden(*args, **kwargs):
+                    raise AssertionError("Cached cosine scores must not be recomputed")
+
+                monkeypatch.setattr(project, "transform_query", forbidden)
+                select("clear")
+                resolved("clear")
+                idle()
+                select("weak")
+                latest = resolved("weak", first["scores"]["token"])
+                idle()
+                assert latest["candidate"]["request_generation"] > first["candidate"]["request_generation"]
+                page.evaluate("(candidate) => dash_clientside.set_props('semantic-result-candidate', {data: candidate})",
+                              first["candidate"])
+                page.wait_for_function("""(token) => {
+                    const probe = JSON.parse(document.querySelector('#cosine-test-probe').textContent || '{}');
+                    return probe.candidate?.token === token;
+                }""", arg=first["candidate"]["token"])
+                page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+                assert json.loads(page.locator("#cosine-test-probe").text_content())["scores"] == latest["scores"]
+                idle()
+                monkeypatch.setattr(project, "transform_query", original_transform)
+
+                # The superseded uncached search remains retryable. A later
+                # selection during an admitted transform waits for only that
+                # correlated task to finish before acquiring its own ticket.
+                reset()
+                select("excellent")
+                assert entered.wait(10)
+                running_id = page.evaluate("window.gecoCosineTicket")
+                assert app._geco_working.status(running_id)["state"] == "running"
+                cache.register("terrible")
+                old_generation = page.evaluate("window.gecoCosineRequestGeneration")
+                select("terrible")
+                page.wait_for_function("(old) => window.gecoCosineRequestGeneration > old", arg=old_generation)
+                release.set()
+                resolved("terrible")
+                idle()
+                assert app._geco_working.status(running_id)["state"] == "succeeded"
+                assert cache.find("excellent", gid) is not None
+                assert cache.find("terrible", gid) is not None
+
                 reset()
                 page.get_by_text("Apply and Review", exact=True).first.click()
                 page.locator("#apply-generate").wait_for(state="visible")
@@ -120,4 +223,5 @@ def test_existing_operations_browser(tmp_path, monkeypatch):
                 assert project.current_annotations(code) == before_evidence
             finally:
                 release.set()
+                page.evaluate("window.releaseCosineRegistration?.()")
                 browser.close()

@@ -2400,12 +2400,41 @@ def create_app(
             const generation = (window.gecoCosineRequestGeneration || 0) + 1;
             window.gecoCosineRequestGeneration = generation;
             const cosine = typeof query === "string" && query.trim() && geometryId != null;
-            const id = cosine ? await window.gecoWorking.start() : null;
-            if (window.gecoCosineRequestGeneration !== generation) {
-                if (id) await window.gecoWorking.finish(id);
-                return window.dash_clientside.no_update;
+            const request = id => ({query, geometry_id: geometryId, id, request_generation: generation});
+            const no = window.dash_clientside.no_update;
+            if (!cosine) return request(null);
+            // Coalesce only overlapping cosine admissions. The latest selection
+            // must not be rejected by its own superseded pending registration.
+            const previous = window.gecoCosineAdmission;
+            const admission = (async () => {
+                if (previous) await previous;
+                if (window.gecoCosineRequestGeneration !== generation) return no;
+                const prior = window.gecoCosineTicket;
+                // Dash may have superseded a request before dispatch. Retire
+                // its pending ticket; finish cannot detach an admitted task.
+                if (window.gecoWorking.owns(prior)) await window.gecoWorking.finish(prior);
+                // An already-dispatched cosine can finish during this handoff.
+                // Wait only for that correlated ticket, not unrelated work.
+                while (window.gecoCosineRequestGeneration === generation &&
+                       window.gecoWorking.owns(prior)) {
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+                if (window.gecoCosineRequestGeneration !== generation) return no;
+                const id = await window.gecoWorking.start();
+                if (id) window.gecoCosineTicket = id;
+                if (window.gecoCosineRequestGeneration !== generation) {
+                    if (id) await window.gecoWorking.finish(id);
+                    return no;
+                }
+                return request(id);
+            })();
+            window.gecoCosineAdmission = admission;
+            try {
+                return await admission;
+            } finally {
+                if (window.gecoCosineAdmission === admission)
+                    window.gecoCosineAdmission = null;
             }
-            return {query, geometry_id: geometryId, id};
         }""",
         Output("semantic-cosine-working-request", "data"),
         Input("semantic-active-query", "data"),
@@ -2526,7 +2555,8 @@ def create_app(
             return no_update
         operation_id = request.get("id")
         try:
-            return display_active_semantic(request.get("query"), request.get("geometry_id"), request)
+            candidate = display_active_semantic(request.get("query"), request.get("geometry_id"), request)
+            return {**candidate, "request_generation": request.get("request_generation")}
         finally:
             if operation_id:
                 app._geco_working.discard_pending(operation_id)
@@ -2540,7 +2570,8 @@ def create_app(
     app.clientside_callback(
         """function(candidate, query, geometryId, currentColorMode, currentScores) {
             const no = window.dash_clientside.no_update;
-            if (!candidate) return [no, no, no, no, no];
+            if (!candidate || candidate.request_generation !== window.gecoCosineRequestGeneration)
+                return [no, no, no, no, no];
             const rerank = query && typeof query === "object" && query.method === "rerank";
             if (rerank) {
                 if (candidate.method !== "rerank" || candidate.query !== query.query ||
