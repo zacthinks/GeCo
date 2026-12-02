@@ -5703,6 +5703,7 @@ class GeometricCoder:
                 classifier_fit_ids=component_fit_ids,
                 committee_fit_id=committee_fit_id,
                 expected_annotation_ids=[int(row["annotation_event_id"]) for row in annotations],
+                expected_unit_ids=unit_ids,
                 proposals=[
                     {
                         "unit_id": proposal.unit_id,

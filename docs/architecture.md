@@ -198,7 +198,7 @@ stage labels (not estimated percentages) when an algorithm or provider is opaque
 | Explicit classifier, Train All, learned committee and Scale training | Evidence, tuning, model fitting, scoring, publication; Scale acquisition refresh | Progress only. Configuration, derived vectors, member scores or individual fits can become durable before the workflow ends. |
 | Scale bootstrap and teaching examples | Confirmed human comparisons / saved example, derived vectors, optional assessment | Progress only. Human evidence must remain authoritative. |
 | Explicit prediction geometry refresh | Retained predictions, projection, result preparation | Abort before replacing the displayed result; score-type changes retain their ordinary callback behavior. |
-| Apply draft generation | Read evidence and frozen scores, build proposals, save draft | Abort before atomic draft publication. Revalidate evidence in the write transaction; prior drafts and human judgments are untouched. |
+| Apply draft generation | Read evidence and frozen scores, build proposals, save draft | Abort before atomic draft publication. Revalidate evidence, ordered unit identity and frozen source membership in the write transaction; prior drafts and human judgments are untouched. |
 
 An accepted Abort may wait for an opaque fit, provider transform or vectorized
 scoring call to return. It does not roll back earlier independent scientific

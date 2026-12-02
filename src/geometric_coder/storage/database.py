@@ -6447,6 +6447,7 @@ class ProjectDatabase:
         committee_fit_id: int | None = None,
         proposals: Sequence[Mapping[str, Any]],
         expected_annotation_ids: Sequence[int] | None = None,
+        expected_unit_ids: Sequence[int] | None = None,
     ) -> int:
         """Persist one immutable draft proposal run and its exact component fits."""
         if aggregation not in COMMITTEE_AGGREGATIONS:
@@ -6460,8 +6461,9 @@ class ProjectDatabase:
         if not proposals:
             raise ValueError("No eligible units remain for Apply proposals.")
         with self.connect() as connection:
-            if expected_annotation_ids is not None:
+            if expected_annotation_ids is not None or expected_unit_ids is not None:
                 connection.execute("BEGIN IMMEDIATE")
+            if expected_annotation_ids is not None:
                 rows = connection.execute(
                     "SELECT annotation_event_id FROM current_annotations "
                     "WHERE code_id=? ORDER BY observation_id, code_id",
@@ -6469,6 +6471,60 @@ class ProjectDatabase:
                 ).fetchall()
                 if [int(row["annotation_event_id"]) for row in rows] != list(expected_annotation_ids):
                     raise ValueError("Human evidence changed; regenerate the proposal draft.")
+            if expected_unit_ids is not None:
+                unit_rows = connection.execute(
+                    "SELECT unit_id FROM units ORDER BY row_position"
+                )
+                if [int(row[0]) for row in unit_rows] != list(expected_unit_ids):
+                    raise ValueError("The atomic observation universe changed; regenerate the proposal draft.")
+                # A retained fit can intentionally be scientifically stale.
+                # Verify its frozen identity and source membership, not its
+                # freshness relative to current labels or model configuration.
+                fit_specs = []
+                for fit_id in classifier_fit_ids:
+                    fit = connection.execute(
+                        "SELECT classifier_spec_id, code_id FROM classifier_fits WHERE classifier_fit_id=?",
+                        (int(fit_id),),
+                    ).fetchone()
+                    if fit is None or int(fit["code_id"]) != int(code_id):
+                        raise ValueError("The retained classifier fit is unavailable.")
+                    fit_specs.append(int(fit["classifier_spec_id"]))
+                if source_kind == "classifier":
+                    source = connection.execute(
+                        "SELECT code_id, status FROM classifier_specs WHERE classifier_spec_id=?",
+                        (int(source_id),),
+                    ).fetchone()
+                    if (source is None or int(source["code_id"]) != int(code_id)
+                            or source["status"] != "active" or fit_specs != [int(source_id)]):
+                        raise ValueError("The selected classifier changed or was removed.")
+                else:
+                    source = connection.execute(
+                        "SELECT code_id, status, aggregation FROM classifier_committees WHERE committee_id=?",
+                        (int(source_id),),
+                    ).fetchone()
+                    if (source is None or int(source["code_id"]) != int(code_id)
+                            or source["status"] != "active"):
+                        raise ValueError("The selected committee was removed.")
+                    if committee_fit_id is not None:
+                        learned = connection.execute(
+                            "SELECT code_id, committee_id, aggregation, member_fit_ids_json "
+                            "FROM classifier_committee_fits WHERE committee_fit_id=?",
+                            (int(committee_fit_id),),
+                        ).fetchone()
+                        if (learned is None or int(learned["code_id"]) != int(code_id)
+                                or int(learned["committee_id"]) != int(source_id)
+                                or learned["aggregation"] != aggregation
+                                or json.loads(learned["member_fit_ids_json"]) != list(classifier_fit_ids)):
+                            raise ValueError("The retained committee fit changed or was removed.")
+                    else:
+                        members = connection.execute(
+                            "SELECT classifier_spec_id FROM classifier_committee_members "
+                            "WHERE committee_id=? ORDER BY member_order",
+                            (int(source_id),),
+                        )
+                        if (source["aggregation"] != aggregation
+                                or sorted(int(row[0]) for row in members) != sorted(fit_specs)):
+                            raise ValueError("The selected committee membership changed.")
             cursor = connection.execute(
                 """
                 INSERT INTO apply_runs(

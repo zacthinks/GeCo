@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import inspect
 import sqlite3
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -257,3 +256,40 @@ def test_teaching_assessment_and_training_are_progress_only(tmp_path):
     assert any("Fitting classifier" in stage for stage in stages)
     assert result[spec]["classifier_fit_id"] != fit["classifier_fit_id"]
     assert project.current_annotations(code) == evidence
+
+
+def test_prediction_geometry_cancel_keeps_prior_result(tmp_path, monkeypatch):
+    from dash import no_update
+    from geometric_coder.ui.app import create_app
+
+    project, _ = project_fixture(tmp_path)
+    code, spec, fit = trained_fixture(project)
+    app = create_app(project, device="cpu")
+    refresh = callback(app, "refresh_prediction_geometry")
+    controller = app._geco_working
+    controller.register(key(1))
+    prior, status = refresh({"id": key(1)}, "probability", code, [spec])
+    assert prior["cache_key"] and "Refreshed" in status
+    assert controller.status(key(1))["state"] == "succeeded"
+    original = project.classifier_prediction_geometry
+    evidence = project.current_annotations(code)
+    predictions = project.database.classifier_predictions(int(fit["classifier_fit_id"]))
+
+    def abort_after_projection(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert controller.abort(key(2))["state"] == "stopping"
+        return result
+
+    monkeypatch.setattr(project, "classifier_prediction_geometry", abort_after_projection)
+    controller.register(key(2))
+    result, status = refresh({"id": key(2)}, "probability", code, [spec])
+    assert result is no_update and "canceled" in status
+    assert controller.status(key(2))["state"] == "canceled"
+    assert project.current_annotations(code) == evidence
+    assert project.database.classifier_predictions(int(fit["classifier_fit_id"])) == predictions
+
+    monkeypatch.setattr(project, "classifier_prediction_geometry", original)
+    controller.register(key(3))
+    result, status = refresh({"id": key(3)}, "probability", code, [spec])
+    assert result["cache_key"] != prior["cache_key"]
+    assert controller.status(key(3))["state"] == "succeeded"
