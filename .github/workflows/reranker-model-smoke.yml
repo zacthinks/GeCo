@@ -2,10 +2,6 @@ name: Reranker model smoke
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches:
-      - main
-      - integration/v0.17.0
 
 jobs:
   model-smoke:
@@ -17,8 +13,8 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync
-      - name: Actual CPU inference for all curated models (manual)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Actual CPU inference for all curated models
+
         env:
           HF_HUB_DISABLE_TELEMETRY: "1"
         run: uv run pytest -q -s benchmarks/test_reranker_models.py

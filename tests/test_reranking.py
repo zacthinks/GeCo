@@ -155,3 +155,66 @@ def test_publication_failure_rolls_back_replacement(project, monkeypatch):
         reranking.evaluate_rerank(project, "q", "org/model", operation=op)
     assert ctl.status("a" * 32)["state"] == "failed"
     assert cache.find_rerank("q", "org/model") == previous
+
+
+def test_effective_runtime_provenance_survives_reopen(project, monkeypatch):
+    from types import SimpleNamespace
+
+    class Transformer:
+        processing_kwargs = {"text": {"truncation": "longest_first"},
+                             "chat_template": {"restore_suffix": True}}
+
+    class LogitScore:
+        pass
+
+    class Identity:
+        pass
+
+    class Scorer:
+        max_length = 32768
+        _geco_original_max_length = 40960
+        tokenizer = SimpleNamespace(
+            model_max_length=32768, truncation_side="right", padding_side="left",
+            chat_template="query/document template",
+        )
+        default_prompt_name = "query"
+        prompts = {"query": "Retrieve relevant passages"}
+        activation_fn = Identity()
+
+        def children(self):
+            return iter([Transformer(), LogitScore()])
+
+        def predict(self, pairs, **kwargs):
+            return np.array([float(text) for _, text in pairs])
+
+    monkeypatch.setattr(reranking, "_load_model", lambda *args: (Scorer(), "a" * 40))
+    monkeypatch.setattr(reranking, "resolve_device", lambda: "cpu")
+    result = reranking.evaluate_rerank(
+        project, "q", "org/model", revision="main", sample_size=2, batch_size=1,
+    )
+    reopened = GeometricCoder.open(project.project_dir)
+    loaded = reopened.saved_semantic_searches.find_rerank("q", "org/model")
+    assert loaded == result
+    provenance = loaded["provenance"]
+    assert provenance["library_versions"] == {
+        name: reranking.version(name) for name in
+        ("sentence-transformers", "transformers", "torch", "huggingface-hub")
+    }
+    assert provenance["max_length"] == 32768
+    assert provenance["configured_max_length"] == 40960
+    assert provenance["tokenizer_max_length"] == 32768
+    assert provenance["effective_prompt"] == "Retrieve relevant passages"
+    assert provenance["chat_template"] == "query/document template"
+    assert provenance["processing_kwargs"]["text"]["truncation"] == "longest_first"
+    assert provenance["restore_chat_suffix"] is True
+    assert provenance["truncation_side"] == "right"
+    assert provenance["padding_side"] == "left"
+    assert provenance["scoring_modules"] == ["Transformer", "LogitScore"]
+    assert provenance["activation"] == "Identity"
+    assert provenance["score_policy"] == "model_default_activation"
+    assert provenance["revision"] == "a" * 40
+    assert provenance["requested_revision"] == "main"
+    assert provenance["device"] == "cpu"
+    assert provenance["batch_size"] == 1
+    assert provenance["selection"] == "uniform_without_replacement"
+    assert isinstance(provenance["seed"], int)
