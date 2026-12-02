@@ -41,12 +41,18 @@ def test_qwen_long_input_suffix_and_inference():
     assert "LogitScore" in runtime_provenance(model)["scoring_modules"]
     assert model.max_length == 32768
     short = model.preprocess([(query, "Paris is the capital of France.")], prompt=prompt)
-    suffix = short["input_ids"][0, -12:].tolist()
-    assert "assistant" in model.tokenizer.decode(suffix)
+    # The suffix starts at the end-of-user marker, not in document content.
+    # Derive it from the pinned revision's published chat template.
+    suffix = model.tokenizer.encode(
+        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n\n",
+        add_special_tokens=False,
+    )
+    assert suffix
+    assert short["input_ids"][0, -len(suffix):].tolist() == suffix
     long_doc = "Paris is the capital of France. " + " irrelevant" * 40000
     full = model.preprocess([(query, long_doc)], prompt=prompt)
     assert full["input_ids"].shape[-1] == 32768
-    assert full["input_ids"][0, -12:].tolist() == suffix
+    assert full["input_ids"][0, -len(suffix):].tolist() == suffix
     assert full["attention_mask"][0, -1].item() == 1
     # Exercise actual inference with forced truncation at a manageable CPU
     # context, using exactly the production preprocessing and scoring path.
@@ -54,7 +60,7 @@ def test_qwen_long_input_suffix_and_inference():
     pairs = [(query, long_doc), (query, "A spoon is a utensil. " + " irrelevant" * 40000)]
     features = model.preprocess(pairs, prompt=prompt)
     assert features["input_ids"].shape[-1] == 1024
-    assert all(row[-12:].tolist() == suffix for row in features["input_ids"])
+    assert all(row[-len(suffix):].tolist() == suffix for row in features["input_ids"])
     started = time.monotonic()
     scores = np.asarray(model.predict(pairs, batch_size=1, show_progress_bar=False))
     assert scores.shape in ((2,), (2, 1))

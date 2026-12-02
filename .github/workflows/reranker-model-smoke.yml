@@ -17,11 +17,15 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync
-      - name: Actual CPU inference for all curated models
+      - name: Actual CPU inference for all curated models (manual)
+        if: github.event_name == 'workflow_dispatch'
         env:
           HF_HUB_DISABLE_TELEMETRY: "1"
         run: uv run pytest -q -s benchmarks/test_reranker_models.py
 
+      - name: Targeted Qwen long-input validation
+        if: github.event_name == 'pull_request'
+        run: uv run pytest -q -s benchmarks/test_reranker_models.py -k qwen_long
       - name: Checkout TeAL for minimum dependency compatibility
         uses: actions/checkout@v7
         with:
