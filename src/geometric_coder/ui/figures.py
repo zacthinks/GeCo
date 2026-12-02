@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Sequence
 from hashlib import blake2b
+import math
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,36 @@ EXPLORE_TRACE_NAMES = (
     "Visited overlay",
     "Focal overlay",
 )
+
+
+def semantic_score_bounds(scores: Sequence[float] | np.ndarray) -> tuple[float, float] | None:
+    """Native finite extrema; pad only an exactly constant score domain."""
+    values = np.asarray(scores, dtype=float)
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return None
+    lower, upper = float(finite.min()), float(finite.max())
+    if lower == upper:
+        padded = upper + 1e-9
+        if padded == upper:
+            padded = math.nextafter(upper, math.inf)
+        if math.isfinite(padded):
+            upper = padded
+        else:
+            lower = math.nextafter(lower, -math.inf)
+    return lower, upper
+
+
+def semantic_score_labels(values: Sequence[float]) -> list[str]:
+    """Keep familiar labels, increasing precision until distinct ticks differ."""
+    labels = [f"{value:.3f}" for value in values]
+    if len(set(labels)) == len(values) and max(map(len, labels), default=0) <= 12:
+        return labels
+    for precision in range(4, 18):
+        labels = [format(value, f".{precision}g") for value in values]
+        if len(set(labels)) == len(values):
+            return labels
+    return [repr(value) for value in values]
 
 
 def one_dimensional_jitter_spread(coordinates: np.ndarray) -> float:
@@ -227,11 +258,7 @@ def build_geometry_figure(
     # Apply one shared semantic colorscale and show one conventional Plotly
     # colorbar on the base eligible trace. Navigation overlays stay colorless.
     if semantic is not None:
-        finite = semantic[np.isfinite(semantic)]
-        color_min = float(np.min(finite)) if finite.size else 0.0
-        color_max = float(np.max(finite)) if finite.size else 1.0
-        if np.isclose(color_min, color_max):
-            color_max = color_min + 1e-9
+        color_min, color_max = semantic_score_bounds(semantic) or (0.0, 1.0)
         trace = figure.data[EXPLORE_ELIGIBLE_TRACE_INDEX]
         trace.marker.colorscale = [
             [0.0, "#2457c5"],
@@ -241,16 +268,14 @@ def build_geometry_figure(
         trace.marker.cmax = color_max
         trace.marker.showscale = bool(active_positions.size)
         if active_positions.size:
-            color_mid = (color_min + color_max) / 2.0
+            # Avoid overflow and omit a midpoint that rounds to an endpoint.
+            color_mid = color_min / 2.0 + color_max / 2.0
+            ticks = sorted({color_min, color_mid, color_max})
             trace.marker.colorbar = {
                 "title": {"text": "Reranking score" if semantic_method == "rerank" else "Cosine similarity", "side": "right"},
                 "tickmode": "array",
-                "tickvals": [color_min, color_mid, color_max],
-                "ticktext": [
-                    f"{color_min:.3f}",
-                    f"{color_mid:.3f}",
-                    f"{color_max:.3f}",
-                ],
+                "tickvals": ticks,
+                "ticktext": semantic_score_labels(ticks),
                 "thickness": 14,
                 "len": 0.72,
                 "x": 1.015,

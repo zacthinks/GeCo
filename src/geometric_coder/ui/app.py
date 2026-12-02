@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime
 from html import escape as html_escape
 from hashlib import blake2b
 import json
+import math
 import re
 import sqlite3
 import uuid
@@ -55,6 +56,8 @@ from geometric_coder.ui.figures import (
     EXPLORE_TRACE_NAMES,
     EXPLORE_VISITED_TRACE_INDEX,
     build_geometry_figure,
+    semantic_score_bounds,
+    semantic_score_labels,
 )
 
 if TYPE_CHECKING:
@@ -168,6 +171,24 @@ _TRANSIENT_EXPLORE_KEYS = frozenset({
 def _semantic_vector_digest(scores: list[float]) -> str:
     """Identify the exact stored float64 score snapshot across cache eviction."""
     return blake2b(np.asarray(scores, dtype="<f8").tobytes(), digest_size=12).hexdigest()
+
+
+def _semantic_range_controls(
+    bounds: tuple[float, float],
+    desired_range: Sequence[float] | None = None,
+) -> tuple[float, float, float, list[float], dict[float, str]]:
+    """Build a native-score slider without a fixed absolute step floor."""
+    lower, upper = bounds
+    span = upper - lower
+    # Divide before subtracting if the full finite-endpoint span overflows.
+    target_step = span / 1000 if math.isfinite(span) else upper / 1000 - lower / 1000
+    # Below one representable increment a step cannot move a handle.
+    step = min(span, max(target_step, math.ulp(lower), math.ulp(upper)))
+    selected = [lower, upper]
+    if desired_range and len(desired_range) == 2:
+        selected = sorted(max(lower, min(upper, float(value))) for value in desired_range)
+    marks = dict(zip((lower, upper), semantic_score_labels([lower, upper]), strict=True))
+    return lower, upper, step, selected, marks
 
 
 def _current_semantic_scores(
@@ -2662,28 +2683,15 @@ def create_app(
         scores = selected_semantic_scores(all_scores, active_query, geometry_id).get(geometry_name)
         if not scores:
             return 0.0, 1.0, 0.001, [0.0, 1.0], {}, hidden, hidden, hidden
-        values = np.asarray(scores, dtype=float)
-        if not np.isfinite(values).any():
+        bounds = semantic_score_bounds(scores)
+        if bounds is None:
             return 0.0, 1.0, 0.001, [0.0, 1.0], {}, hidden, hidden, hidden
-        lower = float(np.nanmin(values))
-        upper = float(np.nanmax(values))
-        if np.isclose(lower, upper):
-            upper = lower + 1e-9
-        selected = [lower, upper]
         # A geometry switch does not change a geometry-independent rerank.
         # Use the slider's current value rather than the original loaded range.
         if (isinstance(active_query, dict) and current_range is not None
                 and callback_context.triggered_id == "geometry-dropdown"):
             desired_range = current_range
-        if desired_range and len(desired_range) == 2:
-            requested_lower = max(lower, min(upper, float(desired_range[0])))
-            requested_upper = max(lower, min(upper, float(desired_range[1])))
-            selected = sorted([requested_lower, requested_upper])
-        step = max((upper - lower) / 1000, 1e-9)
-        marks = {
-            lower: f"{lower:.3f}",
-            upper: f"{upper:.3f}",
-        }
+        lower, upper, step, selected, marks = _semantic_range_controls(bounds, desired_range)
         return (
             lower,
             upper,
@@ -8822,15 +8830,12 @@ def _explore_layout(
         else ""
     )
     initial_scores = initial_semantic_scores.get(geometry_name)
-    if initial_scores:
-        semantic_min = float(np.nanmin(initial_scores))
-        semantic_max = float(np.nanmax(initial_scores))
-        semantic_value = initial_state.get("semantic_range") or [semantic_min, semantic_max]
-        semantic_style = {"display": "block"}
-    else:
-        semantic_min, semantic_max = 0.0, 1.0
-        semantic_value = [0.0, 1.0]
-        semantic_style = {"display": "none"}
+    bounds = semantic_score_bounds(initial_scores) if initial_scores else None
+    semantic_min, semantic_max, semantic_step, semantic_value, semantic_marks = (
+        _semantic_range_controls(bounds, initial_state.get("semantic_range"))
+        if bounds is not None else (0.0, 1.0, 0.001, [0.0, 1.0], {})
+    )
+    semantic_style = {"display": "block" if bounds is not None else "none"}
     initial_page_size = max(1, int(initial_state.get("page_size", 5000)))
     initial_page_count = max(1, (total_units + initial_page_size - 1) // initial_page_size)
     initial_page_number = min(
@@ -8938,21 +8943,9 @@ def _explore_layout(
                                                         id="semantic-range-slider",
                                                         min=semantic_min,
                                                         max=semantic_max,
-                                                        step=max(
-                                                            (semantic_max - semantic_min)
-                                                            / 1000,
-                                                            1e-9,
-                                                        ),
+                                                        step=semantic_step,
                                                         value=semantic_value,
-                                                        marks=(
-                                                            {
-                                                                semantic_min: f"{semantic_min:.3f}",
-                                                                semantic_max: f"{semantic_max:.3f}",
-                                                            }
-                                                            if semantic_style.get("display")
-                                                            != "none"
-                                                            else {}
-                                                        ),
+                                                        marks=semantic_marks,
                                                         allowCross=False,
                                                         allow_direct_input=False,
                                                     ),
