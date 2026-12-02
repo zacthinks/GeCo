@@ -11,6 +11,8 @@ import re
 import sqlite3
 import uuid
 from collections import deque
+from contextlib import nullcontext
+from functools import wraps
 from collections.abc import Iterator, Sequence
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -984,6 +986,7 @@ def create_app(
                 dcc.Store(id="session-create-modal-return-focus", data=None),
                 dcc.Store(id="semantic-scores-store", data={}),
                 dcc.Store(id="semantic-result-candidate", data=None),
+                dcc.Store(id="semantic-cosine-working-request", data=None),
                 dcc.Store(id="semantic-active-query", data=initial_semantic_query),
                 dcc.Store(id="semantic-load-refresh", data=0),
                 dcc.Store(id="semantic-range", data=None),
@@ -2390,13 +2393,21 @@ def create_app(
     def close_rerank_modal(click):
         return {"display": "none"}, ""
 
-    @app.callback(
-        Output("semantic-result-candidate", "data"),
+    app.clientside_callback(
+        """async function(query, geometryId) {
+            // Cache reads and reranking display retain their existing behavior;
+            // only a nonempty cosine request may need an operation ticket.
+            const cosine = typeof query === "string" && query.trim() && geometryId != null;
+            const id = cosine ? await window.gecoWorking.start() : null;
+            return {query, geometry_id: geometryId, id};
+        }""",
+        Output("semantic-cosine-working-request", "data"),
         Input("semantic-active-query", "data"),
         Input("geometry-dropdown", "value"),
         prevent_initial_call=True,
     )
-    def display_active_semantic(query, geometry_id):
+
+    def display_active_semantic(query, geometry_id, request=None):
         """Compute a candidate; the browser alone may commit current results."""
         if isinstance(query, dict) and query.get("method") == "rerank":
             candidate = {key: query.get(key) for key in ("method", "query", "model_id", "result_id")}
@@ -2448,11 +2459,23 @@ def create_app(
             cached = None
         if cached is None:
             try:
-                computed = project.semantic_search(clean, geometry_names=[str(selected["name"])])
-                scores = computed[str(selected["name"])]
-                cache.store(clean, int(geometry_id), scores, expected_query_id=qid,
-                            expected_generation=generation)
-            except (ValueError, KeyError, ConfigurationError, OSError) as error:
+                if request is not None and not request.get("id"):
+                    raise WorkingBusy("Another operation is active or registration failed; retry the search.")
+                with consumer_operation(app, request, cancellable=True) as operation:
+                    computed = project.semantic_search(
+                        clean, geometry_names=[str(selected["name"])],
+                        **progress_kwargs(operation),
+                    )
+                    scores = computed[str(selected["name"])]
+                    if operation is not None:
+                        operation.report("Saving cosine scores")
+                    with operation.commit() if operation is not None else nullcontext():
+                        cache.store(clean, int(geometry_id), scores, expected_query_id=qid,
+                                    expected_generation=generation)
+            except OperationCancelled:
+                return {"query": clean, "geometry_id": geometry_id, "scores": {},
+                        "status": "Cosine search canceled.", "range": None}
+            except (ValueError, KeyError, ConfigurationError, OSError, WorkingBusy) as error:
                 return {"query": clean, "geometry_id": geometry_id, "scores": {},
                         "status": f"Semantic search unavailable: {error}", "range": None}
             except RuntimeError as error:
@@ -2483,6 +2506,23 @@ def create_app(
         return {"query": clean, "geometry_id": int(geometry_id), "query_id": qid, "cosine_generation": generation,
                 "token": token, "bounds": bounds, "status": "",
                 "range": current_range}
+
+    @wraps(display_active_semantic)
+    def dispatch_semantic(request):
+        if not isinstance(request, dict):
+            return no_update
+        operation_id = request.get("id")
+        try:
+            return display_active_semantic(request.get("query"), request.get("geometry_id"), request)
+        finally:
+            if operation_id:
+                app._geco_working.discard_pending(operation_id)
+
+    app.callback(
+        Output("semantic-result-candidate", "data"),
+        Input("semantic-cosine-working-request", "data"),
+        prevent_initial_call=True,
+    )(dispatch_semantic)
 
     app.clientside_callback(
         """function(candidate, query, geometryId, currentColorMode, currentScores) {
@@ -7733,7 +7773,6 @@ def create_app(
                 )
                 if operation is not None:
                     operation.report("Publishing prediction geometry")
-                from contextlib import nullcontext
                 with operation.commit() if operation is not None else nullcontext():
                     cache_key = uuid.uuid4().hex
                     geometry["code_id"] = int(code_id)

@@ -1866,6 +1866,7 @@ class GeometricCoder:
         query: str,
         *,
         geometry_names: Sequence[str] | None = None,
+        progress: Any = None,
     ) -> dict[str, list[float]]:
         """Compute cosine similarity in every selected queryable geometry."""
         clean_query = query.strip()
@@ -1880,12 +1881,18 @@ class GeometricCoder:
                 continue
             if not record["supports_query"]:
                 continue
+            if progress is not None:
+                progress("Loading geometry")
             matrix = self.geometry_matrix(int(record["geometry_id"]))
+            if progress is not None:
+                progress("Transforming query")
             normalized_query = self.transform_query(
                 int(record["geometry_id"]),
                 clean_query,
                 _reference_matrix=matrix,
             )
+            if progress is not None:
+                progress("Computing cosine similarity")
             scores = cosine_similarity(matrix, normalized_query).reshape(-1)
             results[name] = np.asarray(scores, dtype=float).tolist()
         return results
