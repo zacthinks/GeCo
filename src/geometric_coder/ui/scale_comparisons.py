@@ -479,7 +479,7 @@ def register_comparison_callbacks(
             "scale_version": int(project.scale(scale_id)["version_number"]),
         }, message, []
 
-    @app.callback(
+    @working_callback(app,
         Output("scale-bootstrap-modal", "style"),
         Output("scale-bootstrap-code", "options"),
         Output("scale-bootstrap-status", "children"),
@@ -495,6 +495,7 @@ def register_comparison_callbacks(
         State("scale-bootstrap-snapshot", "data"),
         State("active-session-store", "data"),
         State("focus-refresh-store", "data"),
+        working_input="scale-bootstrap-submit",
         prevent_initial_call=True,
     )
     def manage_existing_scale_bootstrap(
@@ -503,7 +504,7 @@ def register_comparison_callbacks(
         confirmation: list[str] | None, snapshot: Any,
         session_id: int | None, refresh: int | None,
     ) -> tuple[Any, list[dict[str, Any]], str, str, Any]:
-        del opened, closed, canceled, submitted
+        del opened, closed, canceled
         trigger = callback_context.triggered_id
         if trigger in {"scale-bootstrap-close", "scale-bootstrap-cancel"}:
             return {"display": "none"}, no_update, "", no_update, no_update
@@ -531,13 +532,16 @@ def register_comparison_callbacks(
                 "", no_update,
             )
         try:
-            result = project.bootstrap_existing_scale_from_code(
-                scale_id, int(code_id),
-                expected_preview=snapshot["preview"],
-                expected_scale_version=int(snapshot["scale_version"]),
-                submission_key=snapshot["token"],
-                session_id=int(session_id) if session_id is not None else None,
-            )
+            with consumer_operation(app, submitted) as operation:
+                if operation is not None:
+                    operation.report("Saving confirmed human comparisons")
+                result = project.bootstrap_existing_scale_from_code(
+                    scale_id, int(code_id),
+                    expected_preview=snapshot["preview"],
+                    expected_scale_version=int(snapshot["scale_version"]),
+                    submission_key=snapshot["token"],
+                    session_id=int(session_id) if session_id is not None else None,
+                )
         except (KeyError, TypeError, ValueError, RuntimeError) as error:
             return {"display": "flex"}, no_update, str(error), "", no_update
         return (

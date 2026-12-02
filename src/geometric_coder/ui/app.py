@@ -880,6 +880,8 @@ def create_app(
                     "semantic-result-candidate": "data",
                     "view-refresh-store": "data",
                     "topic-create-status": "children",
+                    "scale-bootstrap-status": "children",
+                    "code-modal-status": "children",
                     "scale-model-train-status": "children",
                     "focus-refresh-store": "data",
                     "explore-code-status": "children",
@@ -4531,7 +4533,7 @@ def create_app(
             children.append(html.Small(f"{inactive:,} inactive example{'s' if inactive != 1 else ''}"))
         return children
 
-    @app.callback(
+    @working_callback(app,
         Output("teaching-example-modal", "style"),
         Output("teaching-example-status", "children"),
         Output("teaching-example-refresh-store", "data", allow_duplicate=True),
@@ -4558,6 +4560,7 @@ def create_app(
         State("focus-recommendation-source", "value"),
         State("focus-active-classifier-dropdown", "value"),
         State("focus-committee-dropdown", "value"),
+        working_input="teaching-example-save",
         prevent_initial_call=True,
     )
     def manage_teaching_example_modal(
@@ -4581,7 +4584,7 @@ def create_app(
         active_classifier_spec_id: int | None,
         committee_id: int | None,
     ) -> tuple[dict[str, str], str, int, Any, Any, Any, Any]:
-        del code_center_open_clicks, focus_open_clicks, close_clicks, save_clicks
+        del code_center_open_clicks, focus_open_clicks, close_clicks
         triggered = callback_context.triggered_id
         if triggered == "teaching-example-close":
             return (
@@ -4611,11 +4614,13 @@ def create_app(
                 no_update, no_update, int(selected_code_id), no_update,
             )
         try:
-            observation_id = project.create_teaching_example(
-                code_id=int(selected_code_id), text=clean_text,
-                label=str(label or "positive"), note=(note or "").strip(),
-                assess_before_training="assess" in set(assess_values or []),
-            )
+            with consumer_operation(app, save_clicks) as operation:
+                observation_id = project.create_teaching_example(
+                    code_id=int(selected_code_id), text=clean_text,
+                    label=str(label or "positive"), note=(note or "").strip(),
+                    assess_before_training="assess" in set(assess_values or []),
+                    **progress_kwargs(operation),
+                )
         except Exception as error:
             return (
                 {"display": "flex"}, str(error), int(refresh or 0),
@@ -5438,7 +5443,7 @@ def create_app(
             )
         return {"preview": preview, "token": uuid.uuid4().hex}, explanation, []
 
-    @app.callback(
+    @working_callback(app,
         Output("code-modal", "style"),
         Output("code-modal-target-store", "data"),
         Output("explore-code-refresh-store", "data", allow_duplicate=True),
@@ -5469,6 +5474,7 @@ def create_app(
         State("code-modal-bootstrap-confirm", "value"),
         State("code-modal-bootstrap-snapshot", "data"),
         State("active-session-store", "data"),
+        working_input="code-modal-create-button",
         prevent_initial_call=True,
     )
     def manage_code_modal(
@@ -5491,7 +5497,7 @@ def create_app(
         bootstrap_snapshot: dict[str, Any] | None = None,
         session_id: int | None = None,
     ) -> tuple[Any, ...]:
-        del explore_open, focus_open, center_open, cancel_header, cancel_footer, create_clicks
+        del explore_open, focus_open, center_open, cancel_header, cancel_footer
         triggered = callback_context.triggered_id
         if triggered == "explore-new-code-button":
             return (
@@ -5540,12 +5546,15 @@ def create_app(
                             "Select a Code, review the complete comparison count, "
                             "and confirm the Present > Absent assumption."
                         )
-                    created = project.create_scale_from_code(
-                        clean_name, definition or "", int(bootstrap_code_id),
-                        expected_preview=bootstrap_snapshot["preview"],
-                        submission_key=bootstrap_snapshot["token"],
-                        session_id=int(session_id) if session_id is not None else None,
-                    )
+                    with consumer_operation(app, create_clicks) as operation:
+                        if operation is not None:
+                            operation.report("Saving confirmed Scale and human comparisons")
+                        created = project.create_scale_from_code(
+                            clean_name, definition or "", int(bootstrap_code_id),
+                            expected_preview=bootstrap_snapshot["preview"],
+                            submission_key=bootstrap_snapshot["token"],
+                            session_id=int(session_id) if session_id is not None else None,
+                        )
                     construct_id = int(created["scale_id"])
                 else:
                     construct_id = project.create_scale(clean_name, definition or "")
@@ -7441,13 +7450,14 @@ def create_app(
             ]
         return options, selected
 
-    @app.callback(
+    @working_callback(app,
         Output("prediction-geometry-refresh-store", "data"),
         Output("focus-prediction-status", "children"),
         Input("focus-prediction-refresh", "n_clicks"),
         Input("focus-prediction-score-type", "value"),
         State("focus-code-dropdown", "value"),
         State("focus-prediction-fits", "value"),
+        working_input="focus-prediction-refresh",
         prevent_initial_call=True,
     )
     def refresh_prediction_geometry(
@@ -7456,7 +7466,6 @@ def create_app(
         code_id: int | None,
         classifier_spec_ids: list[int] | None,
     ) -> tuple[dict[str, Any] | Any, str]:
-        del clicks
         if code_id is None:
             return no_update, "Select a code first."
         spec_ids = [int(value) for value in (classifier_spec_ids or [])]
@@ -7474,20 +7483,28 @@ def create_app(
             return no_update, "Train these classifiers first: " + ", ".join(missing) + "."
         fit_ids = [int(row["classifier_fit_id"]) for row in status_rows]
         try:
-            geometry = _compact_prediction_geometry(
-                project.classifier_prediction_geometry(
-                    code_id=int(code_id), classifier_fit_ids=fit_ids,
-                    score_type=str(score_type or "probability"),
-                    compact_for_ui=True,
+            with consumer_operation(app, clicks, cancellable=True) as operation:
+                geometry = _compact_prediction_geometry(
+                    project.classifier_prediction_geometry(
+                        code_id=int(code_id), classifier_fit_ids=fit_ids,
+                        score_type=str(score_type or "probability"),
+                        compact_for_ui=True,
+                        **progress_kwargs(operation),
+                    )
                 )
-            )
-        except (KeyError, ValueError) as error:
+                if operation is not None:
+                    operation.report("Publishing prediction geometry")
+                from contextlib import nullcontext
+                with operation.commit() if operation is not None else nullcontext():
+                    cache_key = uuid.uuid4().hex
+                    geometry["code_id"] = int(code_id)
+                    prediction_geometry_cache[cache_key] = geometry
+                    while len(prediction_geometry_cache) > 4:
+                        prediction_geometry_cache.pop(next(iter(prediction_geometry_cache)))
+        except OperationCancelled:
+            return no_update, "Prediction geometry refresh canceled."
+        except (KeyError, ValueError, WorkingBusy) as error:
             return no_update, str(error)
-        cache_key = uuid.uuid4().hex
-        geometry["code_id"] = int(code_id)
-        prediction_geometry_cache[cache_key] = geometry
-        while len(prediction_geometry_cache) > 4:
-            prediction_geometry_cache.pop(next(iter(prediction_geometry_cache)))
         method_labels = {
             "one_dimension_with_jitter": "one classifier with deterministic jitter",
             "two_classifier_scores": "two direct classifier-score axes",
