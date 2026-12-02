@@ -96,13 +96,29 @@ def test_reranking_browser(tmp_path, monkeypatch):
                 # Seed another model's partial result and a cosine result for
                 # the identical query. Load must not calculate either.
                 partial_model = reranking.RERANK_MODELS[1][0]
-                cache.store_rerank(cache.capture_rerank("q", partial_model),
-                                   [0, 2, 4], [-5., 0., 5.], provenance={})
+                partial_id = cache.store_rerank(cache.capture_rerank("q", partial_model),
+                                                [0, 2, 4], [-5., 0., 5.], provenance={})
                 cache.store("q", lexical_id, np.linspace(0., 1., 20))
                 calls_before = len(calls)
                 page.locator("#semantic-load-open").click()
                 rows = page.locator("#semantic-load-list .saved-filter-set-row")
                 playwright.expect(rows).to_have_count(3)
+                # Corrupt just the prospective saved entry. A failed Load
+                # must retain the previous active full result and report why.
+                with project.database.connect() as con:
+                    coverage = con.execute(
+                        "SELECT coverage_blob FROM semantic_search_results WHERE result_id=?",
+                        (partial_id,),
+                    ).fetchone()[0]
+                    con.execute("UPDATE semantic_search_results SET coverage_blob=? WHERE result_id=?",
+                                (b"invalid coverage", partial_id))
+                rows.filter(has_text=partial_model).get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(page.locator("#semantic-load-status")).to_contain_text("Cannot load reranking")
+                playwright.expect(page.locator("#semantic-search-status")).to_contain_text("20/20")
+                assert len(calls) == calls_before
+                with project.database.connect() as con:
+                    con.execute("UPDATE semantic_search_results SET coverage_blob=? WHERE result_id=?",
+                                (coverage, partial_id))
                 rows.filter(has_text=partial_model).get_by_role("button", name="Load", exact=True).click()
                 playwright.expect(page.locator("#semantic-search-status")).to_contain_text("3/20")
                 playwright.expect(page.locator("#semantic-search-status")).to_contain_text(partial_model)

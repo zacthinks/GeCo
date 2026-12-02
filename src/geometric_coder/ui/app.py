@@ -1237,6 +1237,7 @@ def create_app(
                                       html.Button("×", id="semantic-load-close", n_clicks=0, className="modal-close-icon")],
                                      className="modal-header"),
                             html.Div(id="semantic-load-list"),
+                            html.Div(id="semantic-load-status", role="status", className="control-status"),
                         ], className="modal-card"),
                     ], id="semantic-load-modal", className="modal-overlay", style={"display": "none"}),
                     _rerank_modal(project, html=html, dcc=dcc),
@@ -2158,6 +2159,7 @@ def create_app(
     @app.callback(
         Output("semantic-load-modal", "style"),
         Output("semantic-load-list", "children"),
+        Output("semantic-load-status", "children"),
         Input("semantic-load-open", "n_clicks"),
         Input("semantic-load-close", "n_clicks"),
         Input("semantic-load-refresh", "data"),
@@ -2165,7 +2167,7 @@ def create_app(
     )
     def semantic_load_dialog(_open, _close, _refresh):
         if callback_context.triggered_id == "semantic-load-close":
-            return {"display": "none"}, no_update
+            return {"display": "none"}, no_update, ""
         cache = project.saved_semantic_searches
         rows = cache.queries() + cache.rerank_results()
         children = [
@@ -2183,7 +2185,7 @@ def create_app(
                             className="danger-action", title="Delete saved query"),
             ], className="saved-filter-set-row") for entry in rows
         ] or [html.P("No saved semantic searches.", className="filter-empty-state")]
-        return {"display": "flex"}, children
+        return {"display": "flex"}, children, ""
 
     @app.callback(
         Output("semantic-active-query", "data", allow_duplicate=True),
@@ -2193,6 +2195,7 @@ def create_app(
         Output("topic-model-selector", "value", allow_duplicate=True),
         Output("semantic-delete-pending", "data"),
         Output("semantic-delete-confirm", "displayed"),
+        Output("semantic-load-status", "children", allow_duplicate=True),
         Input({"type": "semantic-load-query", "index": ALL}, "n_clicks"),
         Input({"type": "semantic-delete-query", "index": ALL}, "n_clicks"),
         State("semantic-active-query", "data"),
@@ -2202,22 +2205,31 @@ def create_app(
     def select_saved_query(_loads, _deletes, active, revision):
         trigger = callback_context.triggered_id
         if not _is_semantic_modal_click(trigger, callback_context.triggered):
-            return (no_update,) * 7
+            return (no_update,) * 8
         qid = int(trigger["index"])
         if trigger["type"] == "semantic-delete-query":
-            return no_update, no_update, no_update, no_update, no_update, qid, True
+            return no_update, no_update, no_update, no_update, no_update, qid, True, ""
         if qid < 0:
-            saved = next((row for row in project.saved_semantic_searches.rerank_results()
-                          if row["result_id"] == -qid), None)
-            if saved is None:
-                return (no_update,) * 7
+            cache = project.saved_semantic_searches
+            row = next((row for row in cache.rerank_results()
+                        if row["result_id"] == -qid), None)
+            if row is None:
+                return (*((no_update,) * 7), "Saved reranking is no longer available.")
+            # Validate before replacing the active selection. A later concurrent
+            # mutation is still checked by the candidate and token guards.
+            try:
+                saved = cache.find_rerank(row["query"], row["model_id"], expected_result_id=-qid)
+                if saved is None:
+                    raise ValueError("Saved reranking is no longer available.")
+            except ValueError as error:
+                return (*((no_update,) * 7), f"Cannot load reranking: {error}")
             selector = {key: saved[key] for key in ("method", "query", "model_id", "result_id")}
-            return selector, saved["query"], no_update, {"display": "none"}, None, no_update, False
+            return selector, saved["query"], no_update, {"display": "none"}, None, no_update, False, ""
         query = next((row["query"] for row in project.saved_semantic_searches.queries()
                       if row["query_id"] == qid), None)
         if query is None:
-            return (no_update,) * 7
-        return query, query, no_update, {"display": "none"}, None, no_update, False
+            return (*((no_update,) * 7), "Saved cosine search is no longer available.")
+        return query, query, no_update, {"display": "none"}, None, no_update, False, ""
 
     @app.callback(
         Output("semantic-active-query", "data", allow_duplicate=True),
