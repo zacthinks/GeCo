@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import secrets
+from importlib.metadata import version
 from contextlib import nullcontext
 from numbers import Integral
 from typing import TYPE_CHECKING, Any
@@ -52,7 +53,45 @@ def _load_model(model_id: str, revision: str | None, device: str):
     )
     if getattr(model, "num_labels", None) != 1:
         raise ValueError("Choose a reranker returning one relevance score per pair.")
+    modules = list(model.children())
+    if model_id == "Qwen/Qwen3-Reranker-0.6B" and not any(
+        type(module).__name__ == "LogitScore" for module in modules
+    ):
+        raise ValueError("Qwen3 revision lacks the supported native relevance-scoring module.")
+    # The author advertises 32k even though the current configuration permits
+    # 40960 positions. Do not silently exceed the advertised trained context.
+    model._geco_original_max_length = int(model.max_length)
+    advertised = next((entry[2] for entry in RERANK_MODELS if entry[0] == model_id), None)
+    if advertised is not None and model.max_length > advertised:
+        model.max_length = advertised
     return model, resolved
+
+
+def runtime_provenance(model: Any) -> dict[str, Any]:
+    """Describe the actual inference policy, not just advertised model metadata."""
+    tokenizer = getattr(model, "tokenizer", None)
+    modules = list(model.children()) if hasattr(model, "children") else []
+    first = modules[0] if modules else None
+    prompt_name = getattr(model, "default_prompt_name", None)
+    prompts = getattr(model, "prompts", None) or {}
+    processing = getattr(first, "processing_kwargs", {}) or {}
+    return {
+        "library_versions": {name: version(name) for name in
+                             ("sentence-transformers", "transformers", "torch", "huggingface-hub")},
+        "max_length": getattr(model, "max_length", None),
+        "configured_max_length": getattr(model, "_geco_original_max_length", None),
+        "tokenizer_max_length": getattr(tokenizer, "model_max_length", None),
+        "default_prompt_name": prompt_name,
+        "effective_prompt": prompts.get(prompt_name),
+        "prompts": prompts,
+        "chat_template": getattr(tokenizer, "chat_template", None),
+        "processing_kwargs": processing,
+        "truncation_policy": "upstream model preprocessing; limits include query and formatting",
+        "truncation_side": getattr(tokenizer, "truncation_side", None),
+        "restore_chat_suffix": processing.get("chat_template", {}).get("restore_suffix", True),
+        "padding_side": getattr(tokenizer, "padding_side", None),
+        "scoring_modules": [type(module).__name__ for module in modules],
+    }
 
 
 def evaluate_rerank(
@@ -112,9 +151,7 @@ def evaluate_rerank(
     provenance = {
         "seed": seed, "selection": "all" if size == count else "uniform_without_replacement",
         "revision": resolved, "requested_revision": revision, "device": device,
-        "max_length": getattr(model, "max_length", None),
-        "default_prompt_name": getattr(model, "default_prompt_name", None),
-        "prompts": getattr(model, "prompts", None),
+        **runtime_provenance(model),
         "score_policy": "model_default_activation",
         "activation": type(activation).__name__ if activation is not None else None,
         "text_policy": "atomic_text_only", "batch_size": int(batch_size),

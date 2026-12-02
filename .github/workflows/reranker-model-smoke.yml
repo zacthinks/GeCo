@@ -21,3 +21,16 @@ jobs:
         env:
           HF_HUB_DISABLE_TELEMETRY: "1"
         run: uv run pytest -q -s benchmarks/test_reranker_models.py
+
+      - name: Checkout TeAL for minimum dependency compatibility
+        uses: actions/checkout@v7
+        with:
+          repository: zacthinks/text-analysis-lab
+          ref: main
+          path: _teal
+      - name: Verify minimum Sentence Transformers and Transformers 4 with TeAL
+        run: |
+          uv pip install --python .venv/bin/python "sentence-transformers==5.6.0" "transformers>=4.51,<5" -e ./_teal
+          uv pip check --python .venv/bin/python
+          uv run --no-sync pytest -q -s benchmarks/test_reranker_models.py -k qwen_long
+          uv run --no-sync pytest -q -rs tests/test_teal_linked_representations.py
