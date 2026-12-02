@@ -1743,11 +1743,20 @@ class ProjectDatabase:
         supports_transform: bool = False,
         storage_kind: str = "local",
         external_ref: Any | None = None,
+        expected_geometry: tuple[Any, ...] | None = None,
     ) -> int:
         """Register a local or externally backed two-dimensional view."""
         if storage_kind not in {"local", "external"}:
             raise ValueError("storage_kind must be 'local' or 'external'")
         with self.connect() as connection:
+            if expected_geometry is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                source = connection.execute(
+                    "SELECT created_at, matrix_path, state_path FROM geometries WHERE geometry_id=?",
+                    (int(geometry_id),),
+                ).fetchone()
+                if source is None or tuple(source) != expected_geometry:
+                    raise ValueError("Source geometry changed; recreate the view.")
             cursor = connection.execute(
                 """
                 INSERT INTO views(
@@ -6339,6 +6348,7 @@ class ProjectDatabase:
         classifier_fit_ids: Sequence[int],
         committee_fit_id: int | None = None,
         proposals: Sequence[Mapping[str, Any]],
+        expected_annotation_ids: Sequence[int] | None = None,
     ) -> int:
         """Persist one immutable draft proposal run and its exact component fits."""
         if aggregation not in COMMITTEE_AGGREGATIONS:
@@ -6352,6 +6362,15 @@ class ProjectDatabase:
         if not proposals:
             raise ValueError("No eligible units remain for Apply proposals.")
         with self.connect() as connection:
+            if expected_annotation_ids is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                rows = connection.execute(
+                    "SELECT annotation_event_id FROM current_annotations "
+                    "WHERE code_id=? ORDER BY observation_id, code_id",
+                    (int(code_id),),
+                ).fetchall()
+                if [int(row["annotation_event_id"]) for row in rows] != list(expected_annotation_ids):
+                    raise ValueError("Human evidence changed; regenerate the proposal draft.")
             cursor = connection.execute(
                 """
                 INSERT INTO apply_runs(

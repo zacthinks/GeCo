@@ -9,6 +9,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from threading import RLock
 from datetime import UTC, datetime
@@ -1633,6 +1634,7 @@ class GeometricCoder:
         name: str,
         method: str,
         parameters: Mapping[str, Any] | None = None,
+        operation: Any = None,
     ) -> int:
         """Compute, persist, and register a new two-dimensional view."""
         if self.is_external_backed:
@@ -1644,25 +1646,43 @@ class GeometricCoder:
         clean_name = name.strip()
         if not clean_name:
             raise ValueError("View name may not be empty.")
-        self.database.get_geometry(int(geometry_id))
+        if operation is not None:
+            operation.report("Loading geometry")
+        source = self.database.get_geometry(int(geometry_id))
         matrix = self.geometry_matrix(int(geometry_id))
         parameter_dict = dict(parameters or {})
         parameter_dict.pop("n_components", None)
+        if operation is not None:
+            operation.report("Fitting view")
         fitted_view = fit_view(
             matrix,
             ViewSpec(method=method, parameters=parameter_dict),
         )
-        artifact_path = self.artifacts.save_view(clean_name, fitted_view.coordinates)
-        state_path = self.artifacts.save_view_state(clean_name, fitted_view.state)
-        return self.database.register_view(
-            geometry_id=int(geometry_id),
-            name=clean_name,
-            method=method,
-            parameters=parameter_dict,
-            artifact_path=artifact_path,
-            state_path=state_path,
-            supports_transform=fitted_view.supports_transform,
-        )
+        # No artifacts exist before this checkpoint. Once publication starts,
+        # keep Abort disabled until the registration transaction has exited.
+        if operation is not None:
+            operation.report("Saving view")
+        with operation.commit() if operation is not None else nullcontext():
+            # Unique paths also protect existing views when a duplicate or
+            # failed registration would otherwise overwrite a same-name file.
+            artifact_name = f"view_{uuid.uuid4().hex}"
+            try:
+                artifact_path = self.artifacts.save_view(artifact_name, fitted_view.coordinates)
+                state_path = self.artifacts.save_view_state(artifact_name, fitted_view.state)
+                return self.database.register_view(
+                    geometry_id=int(geometry_id),
+                    name=clean_name,
+                    method=method,
+                    parameters=parameter_dict,
+                    artifact_path=artifact_path,
+                    state_path=state_path,
+                    supports_transform=fitted_view.supports_transform,
+                    expected_geometry=(source["created_at"], source["matrix_path"], source["state_path"]),
+                )
+            except BaseException:
+                for suffix in (".npy", ".joblib"):
+                    (self.artifacts.view_dir / (artifact_name + suffix)).unlink(missing_ok=True)
+                raise
 
     def runtime_geometries(self) -> dict[str, Geometry]:
         """Restore fitted geometry pipelines for query transformation."""
@@ -5555,6 +5575,7 @@ class GeometricCoder:
         source_kind: str,
         source_id: int,
         threshold: float = 0.5,
+        operation: Any = None,
     ) -> int:
         """Generate a reviewable draft from one classifier or persisted committee."""
         if source_kind not in {"classifier", "committee"}:
@@ -5562,6 +5583,8 @@ class GeometricCoder:
         if not 0.0 <= float(threshold) <= 1.0:
             raise ValueError("threshold must lie in the closed interval [0, 1]")
         self.database.get_code(int(code_id))
+        if operation is not None:
+            operation.report("Reading human evidence and retained scores")
         annotations = self.database.current_annotations(int(code_id))
         human_labels = self._eligible_training_annotations(int(code_id), annotations)
         if not any(row["value"] == "positive" for row in human_labels) or not any(
@@ -5624,29 +5647,35 @@ class GeometricCoder:
             for row in annotations
             if row["unit_id"] is not None
         }
+        if operation is not None:
+            operation.report("Building reviewable proposals")
         proposals = build_apply_proposals(
             unit_ids=unit_ids,
             probabilities=probabilities,
             eligible_unit_ids=[value for value in unit_ids if value not in reviewed_ids],
             threshold=float(threshold),
         )
-        return self.database.register_apply_run(
-            code_id=int(code_id),
-            aggregation=aggregation,
-            source_kind=source_kind,
-            source_id=int(source_id),
-            threshold=float(threshold),
-            classifier_fit_ids=component_fit_ids,
-            committee_fit_id=committee_fit_id,
-            proposals=[
-                {
-                    "unit_id": proposal.unit_id,
-                    "probability": proposal.probability,
-                    "proposed_label": proposal.proposed_label,
-                }
-                for proposal in proposals
-            ],
-        )
+        if operation is not None:
+            operation.report("Saving proposal draft")
+        with operation.commit() if operation is not None else nullcontext():
+            return self.database.register_apply_run(
+                code_id=int(code_id),
+                aggregation=aggregation,
+                source_kind=source_kind,
+                source_id=int(source_id),
+                threshold=float(threshold),
+                classifier_fit_ids=component_fit_ids,
+                committee_fit_id=committee_fit_id,
+                expected_annotation_ids=[int(row["annotation_event_id"]) for row in annotations],
+                proposals=[
+                    {
+                        "unit_id": proposal.unit_id,
+                        "probability": proposal.probability,
+                        "proposed_label": proposal.proposed_label,
+                    }
+                    for proposal in proposals
+                ],
+            )
 
     def apply_runs(
         self,

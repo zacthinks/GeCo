@@ -12,7 +12,7 @@ from typing import Any
 from geometric_coder.ui.working import WorkingBusy
 
 
-def working_callback(app: Any, *dependencies: Any, **options: Any):
+def working_callback(app: Any, *dependencies: Any, working_input: str | None = None, **options: Any):
     """Replace one explicit click Input with a registered request Store.
 
     The original function receives the request as its first argument followed
@@ -22,9 +22,14 @@ def working_callback(app: Any, *dependencies: Any, **options: Any):
     from dash.exceptions import PreventUpdate
 
     inputs = [dep for dep in dependencies if isinstance(dep, Input)]
-    if len(inputs) != 1 or inputs[0].component_property != "n_clicks":
+    selected = [dep for dep in inputs if
+                (working_input is None or dep.component_id == working_input)
+                and dep.component_property == "n_clicks"]
+    if len(selected) != 1 or (working_input is None and len(inputs) != 1):
         raise ValueError("A working callback requires one explicit click input")
-    click = inputs[0]
+    click = selected[0]
+    position = inputs.index(click)
+    other_inputs = [dep for dep in inputs if dep is not click]
     states = [dep for dep in dependencies if isinstance(dep, State)]
     outputs = [dep for dep in dependencies if isinstance(dep, Output)]
     store = f"{click.component_id}-working-request"
@@ -36,25 +41,41 @@ def working_callback(app: Any, *dependencies: Any, **options: Any):
             if (!id) return window.dash_clientside.no_update;
             return {id, click, args};
         }""",
-        Output(store, "data"), click, *states, prevent_initial_call=True,
+        Output(store, "data"), click,
+        *[State(dep.component_id, dep.component_property) for dep in other_inputs],
+        *states, prevent_initial_call=True,
     )
 
     def decorate(fn):
         @wraps(fn)
-        def dispatch(request):
+        def dispatch(*args):
+            from dash import callback_context
+
+            request = args[position]
+            if other_inputs and callback_context.triggered_id != store:
+                # Non-computational modal interactions retain their original
+                # arguments and do not reuse a previous ticket.
+                values = list(args)
+                values[position] = 0
+                return fn(*values)
             if not isinstance(request, dict):
                 raise PreventUpdate
             operation_id = request.get("id")
             try:
-                if not isinstance(request.get("args"), list) or len(request["args"]) != len(states):
+                captured = request.get("args")
+                if not isinstance(captured, list) or len(captured) != len(other_inputs) + len(states):
                     raise PreventUpdate
-                return fn(request, *request["args"])
+                values = list(captured)
+                values.insert(position, request)
+                return fn(*values)
             finally:
                 # Validation may return before entering the operation.
                 # Discard only an unused ticket, never an admitted operation.
                 app._geco_working.discard_pending(operation_id)
 
-        app.callback(*outputs, Input(store, "data"), **options)(dispatch)
+        server_inputs = list(inputs)
+        server_inputs[position] = Input(store, "data")
+        app.callback(*outputs, *server_inputs, *(states if other_inputs else []), **options)(dispatch)
         return fn
 
     return decorate

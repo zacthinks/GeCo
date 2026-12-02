@@ -828,7 +828,7 @@ def create_app(
     )
     app.index_string = _geco_index_string()
     app._geco_execution_device = device
-    from geometric_coder.ui.working import install_working_controller, WorkingBusy
+    from geometric_coder.ui.working import install_working_controller, OperationCancelled, WorkingBusy
     from geometric_coder.ui.working_callbacks import (
         consumer_operation, progress_kwargs, working_callback,
     )
@@ -2005,7 +2005,7 @@ def create_app(
             ).shape[1])
         return {"display": "block"} if dimensions == 1 else {"display": "none"}
 
-    @app.callback(
+    @working_callback(app,
         Output("projection-modal", "style"),
         Output("view-refresh-store", "data"),
         Output("desired-view-store", "data", allow_duplicate=True),
@@ -2030,6 +2030,7 @@ def create_app(
         State("projection-svd-n-iter", "value"),
         State("projection-svd-random-state", "value"),
         State("view-refresh-store", "data"),
+        working_input="projection-create-button",
         prevent_initial_call=True,
         running=[
             (Output("projection-create-button", "disabled"), True, False),
@@ -2062,7 +2063,7 @@ def create_app(
         svd_random_state: int | None,
         refresh: int | None,
     ) -> tuple[dict[str, str], int | Any, int | Any, str | Any]:
-        del open_clicks, cancel_clicks, cancel_footer_clicks, create_clicks
+        del open_clicks, cancel_clicks, cancel_footer_clicks
         triggered = callback_context.triggered_id
         if triggered == "projection-open-button":
             return {"display": "flex"}, no_update, no_update, ""
@@ -2092,13 +2093,17 @@ def create_app(
             clean_name = (name or "").strip() or (
                 f"{geometry_name}_{method}_{len(project.views(int(geometry_id))) + 1}"
             )
-            view_id = project.create_view(
-                geometry_id=int(geometry_id),
-                name=clean_name,
-                method=str(method),
-                parameters=parameters,
-            )
-        except (KeyError, TypeError, ValueError) as error:
+            with consumer_operation(app, create_clicks, cancellable=True) as operation:
+                view_id = project.create_view(
+                    geometry_id=int(geometry_id),
+                    name=clean_name,
+                    method=str(method),
+                    parameters=parameters,
+                    **({"operation": operation} if operation is not None else {}),
+                )
+        except OperationCancelled:
+            return {"display": "flex"}, no_update, no_update, "View creation canceled."
+        except (KeyError, TypeError, ValueError, WorkingBusy, sqlite3.DatabaseError) as error:
             return {"display": "flex"}, int(refresh or 0), no_update, str(error)
         return (
             {"display": "none"},
@@ -7823,7 +7828,7 @@ def create_app(
         )
         return options, value
 
-    @app.callback(
+    @working_callback(app,
         Output("apply-status", "children", allow_duplicate=True),
         Output("apply-refresh-store", "data", allow_duplicate=True),
         Output("apply-run-dropdown", "options", allow_duplicate=True),
@@ -7842,20 +7847,23 @@ def create_app(
         threshold: float | None,
         refresh: int | None,
     ) -> tuple[str, int, Any, Any]:
-        del n_clicks
         if code_id is None:
             return "Create or select a code first.", int(refresh or 0), no_update, no_update
         if not source_value or ":" not in str(source_value):
             return "Train and select a classifier or committee first.", int(refresh or 0), no_update, no_update
         source_kind, source_id_text = str(source_value).split(":", 1)
         try:
-            draft_id = project.create_apply_run(
-                code_id=int(code_id),
-                source_kind=source_kind,
-                source_id=int(source_id_text),
-                threshold=float(threshold if threshold is not None else 0.5),
-            )
-        except (KeyError, ValueError) as error:
+            with consumer_operation(app, n_clicks, cancellable=True) as operation:
+                draft_id = project.create_apply_run(
+                    code_id=int(code_id),
+                    source_kind=source_kind,
+                    source_id=int(source_id_text),
+                    threshold=float(threshold if threshold is not None else 0.5),
+                    **({"operation": operation} if operation is not None else {}),
+                )
+        except OperationCancelled:
+            return "Proposal generation canceled.", no_update, no_update, no_update
+        except (KeyError, ValueError, WorkingBusy) as error:
             return str(error), int(refresh or 0), no_update, no_update
         draft_options = _apply_run_options(
             [
