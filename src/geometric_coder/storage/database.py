@@ -6447,6 +6447,7 @@ class ProjectDatabase:
         committee_fit_id: int | None = None,
         proposals: Sequence[Mapping[str, Any]],
         expected_annotation_ids: Sequence[int] | None = None,
+        expected_eligible_annotation_ids: Sequence[int] | None = None,
         expected_unit_ids: Sequence[int] | None = None,
     ) -> int:
         """Persist one immutable draft proposal run and its exact component fits."""
@@ -6461,7 +6462,8 @@ class ProjectDatabase:
         if not proposals:
             raise ValueError("No eligible units remain for Apply proposals.")
         with self.connect() as connection:
-            if expected_annotation_ids is not None or expected_unit_ids is not None:
+            if (expected_annotation_ids is not None or expected_unit_ids is not None
+                    or expected_eligible_annotation_ids is not None):
                 connection.execute("BEGIN IMMEDIATE")
             if expected_annotation_ids is not None:
                 rows = connection.execute(
@@ -6471,6 +6473,20 @@ class ProjectDatabase:
                 ).fetchall()
                 if [int(row["annotation_event_id"]) for row in rows] != list(expected_annotation_ids):
                     raise ValueError("Human evidence changed; regenerate the proposal draft.")
+            if expected_eligible_annotation_ids is not None:
+                # Match the project training-evidence rule: only positive/negative
+                # assignments, excluding this code's inactive/deleted teaching examples.
+                rows = connection.execute(
+                    """SELECT ca.annotation_event_id FROM current_annotations AS ca
+                       LEFT JOIN teaching_examples AS te
+                         ON te.observation_id = ca.observation_id AND te.code_id = ca.code_id
+                       WHERE ca.code_id = ? AND ca.value IN ('positive', 'negative')
+                         AND COALESCE(te.status, 'active') = 'active'
+                       ORDER BY ca.observation_id, ca.code_id""",
+                    (int(code_id),),
+                ).fetchall()
+                if [int(row[0]) for row in rows] != list(expected_eligible_annotation_ids):
+                    raise ValueError("Human evidence eligibility changed; regenerate the proposal draft.")
             if expected_unit_ids is not None:
                 unit_rows = connection.execute(
                     "SELECT unit_id FROM units ORDER BY row_position"

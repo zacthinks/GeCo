@@ -293,3 +293,49 @@ def test_prediction_geometry_cancel_keeps_prior_result(tmp_path, monkeypatch):
     result, status = refresh({"id": key(3)}, "probability", code, [spec])
     assert result["cache_key"] != prior["cache_key"]
     assert controller.status(key(3))["state"] == "succeeded"
+
+
+@pytest.mark.parametrize("status", ["inactive", "deleted"])
+def test_apply_teaching_eligibility_change_preserves_draft_and_retry(tmp_path, monkeypatch, status):
+    from geometric_coder import project as project_module
+
+    project, gid = project_fixture(tmp_path)
+    code = project.create_code("Quality")
+    spec = project.create_classifier_spec(code_id=code, name="lexical", geometry_id=gid)
+    observations = project.database.list_observations()
+    for index in (4, 5):
+        project.annotate(int(observations[index]["observation_id"]), code, "negative")
+    teaching = project.create_teaching_example(
+        code_id=code, text="clear useful helpful", label="positive",
+    )
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec)
+    args = dict(code_id=code, source_kind="classifier", source_id=spec)
+    prior = project.create_apply_run(**args)
+    runs = project.apply_runs(code_id=code)
+    proposals = project.apply_proposals(prior)
+    evidence = project.current_annotations(code)
+    original_build = project_module.build_apply_proposals
+
+    def deactivate_after_calculation(*args, **kwargs):
+        result = original_build(*args, **kwargs)
+        project.set_teaching_example_status(teaching, status)
+        return result
+
+    monkeypatch.setattr(project_module, "build_apply_proposals", deactivate_after_calculation)
+    with pytest.raises(ValueError, match="Human evidence eligibility changed"):
+        project.create_apply_run(**args)
+    assert project.apply_runs(code_id=code) == runs
+    assert project.apply_proposals(prior) == proposals
+    assert project.current_annotations(code) == evidence
+    assert project.teaching_examples(code, include_deleted=True)[0]["teaching_status"] == status
+    assert project.training_label_counts(code) == {"positive": 0, "negative": 2}
+
+    monkeypatch.setattr(project_module, "build_apply_proposals", original_build)
+    with pytest.raises(ValueError, match="human-reviewed positive"):
+        project.create_apply_run(**args)
+    project.set_teaching_example_status(teaching, "active")
+    retry = project.create_apply_run(**args)
+    assert retry != prior
+    assert project.apply_run(retry)["classifier_fit_ids"] == [int(fit["classifier_fit_id"])]
+    assert project.apply_proposals(prior) == proposals
+    assert project.current_annotations(code) == evidence
