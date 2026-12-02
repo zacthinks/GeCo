@@ -148,3 +148,40 @@ def test_cosine_delete_reregister_preserves_rerank_but_rejects_old_generation(pr
     assert cache.find("q", gid, expected_query_id=qid,
                       expected_generation=identity[1]) is None
     assert cache.find_rerank("q", "org/model")["result_id"] == rid
+
+
+def test_v22_rewrite_rolls_back_ddl_and_scores_on_failure(project, monkeypatch):
+    cache = project.saved_semantic_searches
+    gid = geometry(project, "a")
+    cache.store("q", gid, [.1, .2, .3], range_values=[.1, .2])
+    path = project.project_dir / project.DATABASE_FILENAME
+    columns = "result_id,query_id,geometry_id,signature,unit_count,scores_blob,range_json,created_at"
+    with sqlite3.connect(path) as con:
+        result = con.execute(f"SELECT {columns} FROM semantic_search_results").fetchone()
+        query = con.execute("SELECT query_id,query,created_at FROM semantic_queries").fetchone()
+        con.execute("DROP TABLE semantic_search_results")
+        con.execute("DROP TABLE semantic_queries")
+        for sql in storage._QUERY_SEARCH_SQL:
+            con.execute(sql)
+        con.execute("INSERT INTO semantic_queries VALUES (?,?,?)", query)
+        con.execute(f"INSERT INTO semantic_search_results ({columns}) VALUES (?,?,?,?,?,?,?,?)", result)
+        con.execute("UPDATE sqlite_sequence SET seq=100 WHERE name='semantic_search_results'")
+        con.execute("UPDATE project SET schema_version=22")
+        before = con.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+    original = storage._MIGRATIONS[22]
+
+    def fail_after_rewrite(con):
+        original(con)
+        raise RuntimeError("injected migration failure")
+
+    monkeypatch.setitem(storage._MIGRATIONS, 22, fail_after_rewrite)
+    with pytest.raises(RuntimeError, match="injected migration failure"):
+        GeometricCoder.open(project.project_dir)
+    with sqlite3.connect(path) as con:
+        assert con.execute("SELECT schema_version FROM project").fetchone()[0] == 22
+        assert con.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall() == before
+        assert con.execute(f"SELECT {columns} FROM semantic_search_results").fetchone() == result
+        assert con.execute("SELECT seq FROM sqlite_sequence WHERE name='semantic_search_results'").fetchone()[0] == 100
+    monkeypatch.setitem(storage._MIGRATIONS, 22, original)
+    reopened = GeometricCoder.open(project.project_dir)
+    assert reopened.saved_semantic_searches.find("q", gid)["scores"] == [.1, .2, .3]
