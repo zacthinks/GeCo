@@ -215,6 +215,15 @@ def test_cosine_abort_generation_race_and_retry(tmp_path, monkeypatch):
     np.testing.assert_allclose(cache.find("clear", gid)["scores"], expected)
     assert controller.status(key(3))["state"] == "succeeded"
 
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Cached cosine scores must not be recomputed")
+
+    monkeypatch.setattr(project, "transform_query", forbidden)
+    controller.register(key(4))
+    cached = compute("clear", gid, {"id": key(4)})
+    assert cached["token"] and cached["cosine_generation"] == result["cosine_generation"]
+    assert controller.status(key(4))["state"] == "succeeded"
+
 
 def test_teaching_assessment_and_training_are_progress_only(tmp_path):
     project, _ = project_fixture(tmp_path)

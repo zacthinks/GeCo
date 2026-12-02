@@ -2397,8 +2397,14 @@ def create_app(
         """async function(query, geometryId) {
             // Cache reads and reranking display retain their existing behavior;
             // only a nonempty cosine request may need an operation ticket.
+            const generation = (window.gecoCosineRequestGeneration || 0) + 1;
+            window.gecoCosineRequestGeneration = generation;
             const cosine = typeof query === "string" && query.trim() && geometryId != null;
             const id = cosine ? await window.gecoWorking.start() : null;
+            if (window.gecoCosineRequestGeneration !== generation) {
+                if (id) await window.gecoWorking.finish(id);
+                return window.dash_clientside.no_update;
+            }
             return {query, geometry_id: geometryId, id};
         }""",
         Output("semantic-cosine-working-request", "data"),
@@ -2447,65 +2453,72 @@ def create_app(
                     "status": "This geometry does not support semantic query transformation.",
                     "range": None}
         cache = project.saved_semantic_searches
-        identity = cache.cosine_identity(clean)
-        if identity is None:
-            return {"query": clean, "geometry_id": geometry_id, "scores": {},
-                    "status": "This saved query is unavailable.", "range": None}
-        qid, generation = identity
         try:
-            cached = cache.find(clean, int(geometry_id), expected_query_id=qid,
-                                expected_generation=generation)
-        except ValueError:
-            cached = None
-        if cached is None:
-            try:
-                if request is not None and not request.get("id"):
-                    raise WorkingBusy("Another operation is active or registration failed; retry the search.")
-                with consumer_operation(app, request, cancellable=True) as operation:
+            # A registered lookup owns its lifecycle even on a cache hit.
+            # If registration was busy, a valid cache may still be read, but
+            # do not start an untracked computation on a miss.
+            context = (consumer_operation(app, request, cancellable=True)
+                       if request is None or request.get("id") else nullcontext(None))
+            with context as operation:
+                if operation is not None:
+                    operation.report("Checking saved cosine scores")
+                identity = cache.cosine_identity(clean)
+                if identity is None:
+                    raise ValueError("This saved query is unavailable.")
+                qid, generation = identity
+                try:
+                    cached = cache.find(clean, int(geometry_id), expected_query_id=qid,
+                                        expected_generation=generation)
+                except ValueError:
+                    cached = None
+                if cached is None:
+                    if request is not None and not request.get("id"):
+                        raise WorkingBusy("Another operation is active or registration failed; retry the search.")
                     computed = project.semantic_search(
                         clean, geometry_names=[str(selected["name"])],
                         **progress_kwargs(operation),
                     )
                     scores = computed[str(selected["name"])]
-                    if operation is not None:
-                        operation.report("Saving cosine scores")
-                    with operation.commit() if operation is not None else nullcontext():
+                    current_range = None
+                else:
+                    scores = cached["scores"]
+                    current_range = cached["range"]
+                retained_scores = [float(value) for value in scores]
+                token = f"{uuid.uuid4().hex}.{_semantic_vector_digest(retained_scores)}"
+                bounds = (
+                    [float(min(retained_scores)), float(max(retained_scores))]
+                    if retained_scores else None
+                )
+                if operation is not None:
+                    operation.report("Saving cosine scores" if cached is None else "Loading saved cosine scores")
+                with operation.commit() if operation is not None else nullcontext():
+                    if cached is None:
                         cache.store(clean, int(geometry_id), scores, expected_query_id=qid,
                                     expected_generation=generation)
-            except OperationCancelled:
-                return {"query": clean, "geometry_id": geometry_id, "scores": {},
-                        "status": "Cosine search canceled.", "range": None}
-            except (ValueError, KeyError, ConfigurationError, OSError, WorkingBusy) as error:
-                return {"query": clean, "geometry_id": geometry_id, "scores": {},
-                        "status": f"Semantic search unavailable: {error}", "range": None}
-            except RuntimeError as error:
-                detail = frozen_teal_device_conflict(error)
-                if detail is None:
-                    raise
-                return {"query": clean, "geometry_id": geometry_id, "scores": {},
-                        "status": f"Semantic search unavailable: {detail}", "range": None}
-            current_range = None
-        else:
-            scores = cached["scores"]
-            current_range = cached["range"]
-        # A query deleted after reading the cache must not be displayed.
-        if cache.cosine_identity(clean) != identity:
+                    # Preserve registration-generation validation for both
+                    # computed and cached candidates.
+                    if cache.cosine_identity(clean) != identity:
+                        raise ValueError("This saved query was deleted.")
+                    with semantic_vector_lock:
+                        semantic_vectors[token] = (clean, int(geometry_id), int(qid), retained_scores)
+                        semantic_vector_order.append(token)
+                        while len(semantic_vector_order) > 8:
+                            semantic_vectors.pop(semantic_vector_order.popleft(), None)
+                return {"query": clean, "geometry_id": int(geometry_id), "query_id": qid,
+                        "cosine_generation": generation, "token": token, "bounds": bounds,
+                        "status": "", "range": current_range}
+        except OperationCancelled:
             return {"query": clean, "geometry_id": geometry_id, "scores": {},
-                    "status": "This saved query was deleted.", "range": None}
-        retained_scores = [float(value) for value in scores]
-        token = f"{uuid.uuid4().hex}.{_semantic_vector_digest(retained_scores)}"
-        with semantic_vector_lock:
-            semantic_vectors[token] = (clean, int(geometry_id), int(qid), retained_scores)
-            semantic_vector_order.append(token)
-            while len(semantic_vector_order) > 8:
-                semantic_vectors.pop(semantic_vector_order.popleft(), None)
-        bounds = (
-            [float(min(retained_scores)), float(max(retained_scores))]
-            if retained_scores else None
-        )
-        return {"query": clean, "geometry_id": int(geometry_id), "query_id": qid, "cosine_generation": generation,
-                "token": token, "bounds": bounds, "status": "",
-                "range": current_range}
+                    "status": "Cosine search canceled.", "range": None}
+        except (ValueError, KeyError, ConfigurationError, OSError, WorkingBusy) as error:
+            return {"query": clean, "geometry_id": geometry_id, "scores": {},
+                    "status": f"Semantic search unavailable: {error}", "range": None}
+        except RuntimeError as error:
+            detail = frozen_teal_device_conflict(error)
+            if detail is None:
+                raise
+            return {"query": clean, "geometry_id": geometry_id, "scores": {},
+                    "status": f"Semantic search unavailable: {detail}", "range": None}
 
     @wraps(display_active_semantic)
     def dispatch_semantic(request):
