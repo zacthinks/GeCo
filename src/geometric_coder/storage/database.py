@@ -20,7 +20,7 @@ from geometric_coder.committee_stacking import (
     TRAINABLE_COMMITTEE_AGGREGATIONS, normalize_aggregation_hyperparameters,
 )
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 _SAVED_SEARCH_SQL = (
     """CREATE TABLE semantic_search_results (
@@ -976,6 +976,102 @@ def _migrate_21_to_22(connection: sqlite3.Connection) -> None:
     )
 
 
+# Keep _QUERY_SEARCH_SQL unchanged for the historical 16 -> 17 migration.
+_TYPED_SEARCH_SQL = (
+    """CREATE TABLE semantic_search_results (
+        result_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        query_id INTEGER NOT NULL REFERENCES semantic_queries(query_id) ON DELETE CASCADE,
+        method TEXT NOT NULL DEFAULT 'cosine' CHECK (method IN ('cosine', 'rerank')),
+        geometry_id INTEGER,
+        model_id TEXT,
+        signature TEXT NOT NULL,
+        unit_count INTEGER NOT NULL,
+        scores_blob BLOB NOT NULL,
+        coverage_blob BLOB,
+        scored_count INTEGER,
+        provenance_json TEXT,
+        range_json TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(query_id, geometry_id),
+        CHECK ((method='cosine' AND geometry_id IS NOT NULL AND model_id IS NULL
+                AND coverage_blob IS NULL AND scored_count IS NULL AND provenance_json IS NULL)
+            OR (method='rerank' AND geometry_id IS NULL AND model_id IS NOT NULL
+                AND length(trim(model_id)) > 0 AND coverage_blob IS NOT NULL
+                AND scored_count IS NOT NULL AND scored_count BETWEEN 1 AND unit_count
+                AND provenance_json IS NOT NULL))
+    )""",
+    "CREATE INDEX semantic_search_results_geometry_idx ON semantic_search_results(geometry_id)",
+    """CREATE UNIQUE INDEX semantic_search_results_model_idx
+       ON semantic_search_results(query_id, model_id) WHERE method='rerank'""",
+)
+
+
+def _migrate_22_to_23(connection: sqlite3.Connection) -> None:
+    """Preserve cosine identities and score bytes; add typed partial results."""
+    query_columns = {r["name"] for r in connection.execute("PRAGMA table_info(semantic_queries)")}
+    if "cosine_registered" not in query_columns:
+        connection.execute(
+            "ALTER TABLE semantic_queries ADD COLUMN cosine_registered INTEGER NOT NULL "
+            "DEFAULT 1 CHECK (cosine_registered IN (0, 1))"
+        )
+    if "cosine_generation" not in query_columns:
+        connection.execute(
+            "ALTER TABLE semantic_queries ADD COLUMN cosine_generation INTEGER NOT NULL DEFAULT 0"
+        )
+    columns = {r["name"] for r in connection.execute("PRAGMA table_info(semantic_search_results)")}
+    # Tests that simulate historical schemas may retain unrelated current tables.
+    if "method" not in columns:
+        sequence = connection.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='semantic_search_results'"
+        ).fetchone()
+        connection.execute("ALTER TABLE semantic_search_results RENAME TO semantic_search_results_v22")
+        connection.execute("DROP INDEX semantic_search_results_geometry_idx")
+        for statement in _TYPED_SEARCH_SQL:
+            connection.execute(statement)
+        connection.execute("""INSERT INTO semantic_search_results
+            (result_id, query_id, geometry_id, signature, unit_count, scores_blob, range_json, created_at)
+            SELECT result_id, query_id, geometry_id, signature, unit_count, scores_blob, range_json, created_at
+            FROM semantic_search_results_v22""")
+        connection.execute("DROP TABLE semantic_search_results_v22")
+        if sequence is not None:
+            connection.execute(
+                "UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='semantic_search_results'",
+                (sequence[0],),
+            )
+            connection.execute(
+                "INSERT INTO sqlite_sequence(name, seq) SELECT 'semantic_search_results', ? "
+                "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='semantic_search_results')",
+                (sequence[0],),
+            )
+    connection.execute("""CREATE TABLE IF NOT EXISTS semantic_search_revisions (
+        singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+        source_revision INTEGER NOT NULL DEFAULT 0,
+        result_revision INTEGER NOT NULL DEFAULT 0
+    )""")
+    connection.execute("INSERT OR IGNORE INTO semantic_search_revisions(singleton) VALUES (1)")
+    # Local atomic texts are immutable via ordinary APIs, including linked
+    # projects. A revision detects direct edits without reading all texts.
+    for suffix, event in (
+        ("insert", "INSERT"), ("delete", "DELETE"),
+        ("update", "UPDATE OF row_position, unit_id, user_key_json, text, observation_id"),
+    ):
+        connection.execute(f"""CREATE TRIGGER IF NOT EXISTS semantic_source_{suffix}
+            AFTER {event} ON units BEGIN
+                UPDATE semantic_search_revisions SET source_revision=source_revision+1;
+            END""")
+    for suffix, event, row in (
+        ("insert", "INSERT", "NEW"), ("delete", "DELETE", "OLD"), ("update", "UPDATE", "NEW"),
+    ):
+        connection.execute(f"""CREATE TRIGGER IF NOT EXISTS semantic_rerank_{suffix}
+            AFTER {event} ON semantic_search_results WHEN {row}.method='rerank' BEGIN
+                UPDATE semantic_search_revisions SET result_revision=result_revision+1;
+            END""")
+    connection.execute("""CREATE TRIGGER IF NOT EXISTS semantic_query_delete
+        AFTER DELETE ON semantic_queries BEGIN
+            UPDATE semantic_search_revisions SET result_revision=result_revision+1;
+        END""")
+
+
 # Each forward step is a fixed historical change, not a rewrite of old schemas.
 # Add a new entry whenever SCHEMA_VERSION increases.
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
@@ -988,6 +1084,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     19: _migrate_19_to_20,
     20: _migrate_20_to_21,
     21: _migrate_21_to_22,
+    22: _migrate_22_to_23,
 }
 
 
@@ -1033,6 +1130,7 @@ class ProjectDatabase:
             connection.executescript(_SCHEMA)
             for statement in _QUERY_SEARCH_SQL:
                 connection.execute(statement)
+            _migrate_22_to_23(connection)
             for statement in _CONSTRUCT_SCHEMA_SQL:
                 connection.execute(statement)
             for statement in _SCALER_SCHEMA_SQL:

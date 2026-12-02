@@ -740,7 +740,7 @@ def create_app(
     # Retain similarity vectors on the server; the browser carries only a
     # query/geometry/query-id/token selector.  Bounded retention avoids a
     # permanent corpus-sized copy per past search.
-    semantic_vectors: dict[str, tuple[str, int, int, list[float]]] = {}
+    semantic_vectors: dict[str, tuple[str, int | str, int, list[float]]] = {}
     semantic_vector_order: deque[str] = deque()
     semantic_vector_lock = Lock()
 
@@ -751,6 +751,41 @@ def create_app(
     ) -> dict[str, list[float]]:
         if not isinstance(payload, dict) or not query or geometry_id is None:
             return {}
+        if isinstance(query, dict):
+            if query.get("method") != "rerank" or payload.get("method") != "rerank":
+                return {}
+            if any(payload.get(k) != query.get(k) for k in ("query", "model_id", "result_id")):
+                return {}
+            try:
+                rid = int(query["result_id"])
+                source_rev = int(payload["source_revision"])
+                token = str(payload["token"])
+                identity = (query["query"], query["model_id"], rid)
+                cache = project.saved_semantic_searches
+                if not cache.rerank_is_current(rid, source_rev):
+                    return {}
+                with semantic_vector_lock:
+                    retained = semantic_vectors.get(token)
+                if retained is None:
+                    saved = cache.find_rerank(identity[0], identity[1], expected_result_id=rid)
+                    if saved is None or saved["source_revision"] != source_rev:
+                        return {}
+                    vector = np.full(saved["unit_count"], np.nan)
+                    vector[saved["positions"]] = saved["scores"]
+                    dense = vector.tolist()
+                    if token != f"rerank.{rid}.{_semantic_vector_digest(dense)}":
+                        return {}
+                    retained = (*identity, dense)
+                    with semantic_vector_lock:
+                        semantic_vectors[token] = retained
+                        semantic_vector_order.append(token)
+                        while len(semantic_vector_order) > 8:
+                            semantic_vectors.pop(semantic_vector_order.popleft(), None)
+                if retained[:3] != identity:
+                    return {}
+                return {str(geometry_by_id[int(geometry_id)]["name"]): retained[3]}
+            except (KeyError, TypeError, ValueError):
+                return {}
         clean = str(query).strip()
         if payload.get("query") != clean or str(payload.get("geometry_id")) != str(geometry_id):
             return {}
@@ -759,18 +794,20 @@ def create_app(
             return _current_semantic_scores(payload, query, geometry_id)
         try:
             expected_query_id = int(payload["query_id"])
+            expected_generation = int(payload.get("cosine_generation", 0))
         except (KeyError, TypeError, ValueError):
             return {}
         # Check identity even on a cache hit: a deleted query must never be
         # revived by an older browser tab or a later query with the same text.
-        if project.saved_semantic_searches.query_id(clean) != expected_query_id:
+        if project.saved_semantic_searches.cosine_identity(clean) != (expected_query_id, expected_generation):
             return {}
         with semantic_vector_lock:
             retained = semantic_vectors.get(token)
         if retained is None:
             try:
                 restored = project.saved_semantic_searches.find(
-                    clean, int(geometry_id), expected_query_id=expected_query_id
+                    clean, int(geometry_id), expected_query_id=expected_query_id,
+                    expected_generation=expected_generation
                 )
             except (ValueError, KeyError, ConfigurationError):
                 return {}
@@ -878,6 +915,7 @@ def create_app(
                 # long enough to need explicit feedback.
                 target_components={
                     "semantic-result-candidate": "data",
+                    "rerank-work-outcome": "data",
                     "view-refresh-store": "data",
                     "topic-create-status": "children",
                     "scale-bootstrap-status": "children",
@@ -1206,9 +1244,11 @@ def create_app(
                                       html.Button("×", id="semantic-load-close", n_clicks=0, className="modal-close-icon")],
                                      className="modal-header"),
                             html.Div(id="semantic-load-list"),
+                            html.Div(id="semantic-load-status", role="status", className="control-status"),
                         ], className="modal-card"),
                     ], id="semantic-load-modal", className="modal-overlay", style={"display": "none"}),
-                    dcc.ConfirmDialog(id="semantic-delete-confirm", message="Delete this saved semantic query and all cached geometry results?"),
+                    _rerank_modal(project, html=html, dcc=dcc),
+                    dcc.ConfirmDialog(id="semantic-delete-confirm", message="Delete this saved semantic search?"),
                     dcc.Store(id="semantic-delete-pending", data=None),
                     representation_modal(project, html=html, dcc=dcc, dash_table=dash_table),
                     html.Div([
@@ -2132,6 +2172,7 @@ def create_app(
     @app.callback(
         Output("semantic-load-modal", "style"),
         Output("semantic-load-list", "children"),
+        Output("semantic-load-status", "children"),
         Input("semantic-load-open", "n_clicks"),
         Input("semantic-load-close", "n_clicks"),
         Input("semantic-load-refresh", "data"),
@@ -2139,17 +2180,25 @@ def create_app(
     )
     def semantic_load_dialog(_open, _close, _refresh):
         if callback_context.triggered_id == "semantic-load-close":
-            return {"display": "none"}, no_update
-        rows = project.saved_semantic_searches.queries()
+            return {"display": "none"}, no_update, ""
+        cache = project.saved_semantic_searches
+        rows = cache.queries() + cache.rerank_results()
         children = [
             html.Div([
-                html.Span(entry["query"]),
-                html.Button("Load", id={"type": "semantic-load-query", "index": entry["query_id"]}, n_clicks=0),
-                html.Button("Delete", id={"type": "semantic-delete-query", "index": entry["query_id"]}, n_clicks=0,
+                html.Div([
+                    html.Span(entry["query"]),
+                    html.Small(
+                        f"Reranking · {entry['model_id']} · {entry['scored_count']}/{entry['unit_count']} · {entry['created_at']}"
+                        if entry.get("method") == "rerank" else "Cosine similarity",
+                        className="modal-help",
+                    ),
+                ]),
+                html.Button("Load", id={"type": "semantic-load-query", "index": -entry["result_id"] if entry.get("method") == "rerank" else entry["query_id"]}, n_clicks=0),
+                html.Button("Delete", id={"type": "semantic-delete-query", "index": -entry["result_id"] if entry.get("method") == "rerank" else entry["query_id"]}, n_clicks=0,
                             className="danger-action", title="Delete saved query"),
             ], className="saved-filter-set-row") for entry in rows
         ] or [html.P("No saved semantic searches.", className="filter-empty-state")]
-        return {"display": "flex"}, children
+        return {"display": "flex"}, children, ""
 
     @app.callback(
         Output("semantic-active-query", "data", allow_duplicate=True),
@@ -2159,6 +2208,7 @@ def create_app(
         Output("topic-model-selector", "value", allow_duplicate=True),
         Output("semantic-delete-pending", "data"),
         Output("semantic-delete-confirm", "displayed"),
+        Output("semantic-load-status", "children", allow_duplicate=True),
         Input({"type": "semantic-load-query", "index": ALL}, "n_clicks"),
         Input({"type": "semantic-delete-query", "index": ALL}, "n_clicks"),
         State("semantic-active-query", "data"),
@@ -2168,15 +2218,31 @@ def create_app(
     def select_saved_query(_loads, _deletes, active, revision):
         trigger = callback_context.triggered_id
         if not _is_semantic_modal_click(trigger, callback_context.triggered):
-            return (no_update,) * 7
+            return (no_update,) * 8
         qid = int(trigger["index"])
         if trigger["type"] == "semantic-delete-query":
-            return no_update, no_update, no_update, no_update, no_update, qid, True
+            return no_update, no_update, no_update, no_update, no_update, qid, True, ""
+        if qid < 0:
+            cache = project.saved_semantic_searches
+            row = next((row for row in cache.rerank_results()
+                        if row["result_id"] == -qid), None)
+            if row is None:
+                return (*((no_update,) * 7), "Saved reranking is no longer available.")
+            # Validate before replacing the active selection. A later concurrent
+            # mutation is still checked by the candidate and token guards.
+            try:
+                saved = cache.find_rerank(row["query"], row["model_id"], expected_result_id=-qid)
+                if saved is None:
+                    raise ValueError("Saved reranking is no longer available.")
+            except ValueError as error:
+                return (*((no_update,) * 7), f"Cannot load reranking: {error}")
+            selector = {key: saved[key] for key in ("method", "query", "model_id", "result_id")}
+            return selector, saved["query"], no_update, {"display": "none"}, None, no_update, False, ""
         query = next((row["query"] for row in project.saved_semantic_searches.queries()
                       if row["query_id"] == qid), None)
         if query is None:
-            return (no_update,) * 7
-        return query, query, no_update, {"display": "none"}, None, no_update, False
+            return (*((no_update,) * 7), "Saved cosine search is no longer available.")
+        return query, query, no_update, {"display": "none"}, None, no_update, False, ""
 
     @app.callback(
         Output("semantic-active-query", "data", allow_duplicate=True),
@@ -2191,11 +2257,18 @@ def create_app(
     def confirm_saved_query_delete(clicks, qid, active, revision):
         if not clicks or qid is None:
             return no_update, no_update, no_update
+        if int(qid) < 0:
+            try:
+                project.saved_semantic_searches.delete_rerank(-int(qid))
+            except KeyError:
+                return no_update, no_update, None
+            clear = isinstance(active, dict) and active.get("result_id") == -int(qid)
+            return ("" if clear else no_update), int(revision or 0) + 1, None
         query = next((row["query"] for row in project.saved_semantic_searches.queries()
                       if row["query_id"] == int(qid)), None)
         if query is None:
             return no_update, no_update, None
-        project.saved_semantic_searches.delete_query(int(qid))
+        project.saved_semantic_searches.delete_cosine(int(qid))
         # Session state no longer stores active queries; the catalog delete
         # cascades through all per-geometry cached vectors.
         return ("" if query == active else no_update), int(revision or 0) + 1, None
@@ -2203,16 +2276,119 @@ def create_app(
     @app.callback(
         Output("semantic-active-query", "data", allow_duplicate=True),
         Output("topic-model-selector", "value", allow_duplicate=True),
+        Output("rerank-modal", "style", allow_duplicate=True),
+        Output("rerank-submitted-query", "data"),
+        Output("rerank-query-preview", "children"),
         Input("semantic-search-button", "n_clicks"),
         Input("semantic-query", "n_submit"),
         State("semantic-query", "value"),
+        State("semantic-rerank-option", "value"),
         prevent_initial_call=True,
     )
-    def submit_semantic_query(_clicks, _enters, query):
+    def submit_semantic_query(_clicks, _enters, query, rerank=None):
         clean = str(query or "").strip()
+        if "rerank" in (rerank or []) and clean:
+            return no_update, no_update, {"display": "flex"}, clean, clean
         if clean:
             project.saved_semantic_searches.register(clean)
-        return clean, (None if clean else no_update)
+        return clean, (None if clean else no_update), {"display": "none"}, None, ""
+
+    @app.callback(
+        Output("rerank-sample-size", "disabled"),
+        Input("rerank-all", "value"),
+    )
+    def rerank_sample_disabled(options):
+        return "all" in (options or [])
+
+    @app.callback(
+        Output("rerank-custom-model", "style"),
+        Input("rerank-model", "value"),
+    )
+    def show_rerank_custom(model):
+        return {"display": "block"} if model == "custom" else {"display": "none"}
+
+    app.clientside_callback(
+        """async function(click, query, model, custom, revision, size, allOptions) {
+            const no = window.dash_clientside.no_update;
+            if (!click || !query) return no;
+            const id = await window.gecoWorking.start();
+            if (!id) return no;
+            return {id, query, model, custom, revision, size, allOptions};
+        }""",
+        Output("rerank-work-request", "data"),
+        Input("rerank-run", "n_clicks"),
+        State("rerank-submitted-query", "data"),
+        State("rerank-model", "value"),
+        State("rerank-custom-model", "value"),
+        State("rerank-revision", "value"),
+        State("rerank-sample-size", "value"),
+        State("rerank-all", "value"),
+        prevent_initial_call=True,
+    )
+
+    @app.callback(
+        Output("rerank-work-outcome", "data"),
+        Input("rerank-work-request", "data"),
+        prevent_initial_call=True,
+    )
+    def run_rerank(request):
+        if not request:
+            return no_update
+        from geometric_coder.reranking import evaluate_rerank
+        from geometric_coder.ui.working import OperationCancelled, WorkingBusy
+        operation_id = request["id"]
+        try:
+            with app._geco_working.operation(
+                operation_id, progress=True, cancellable=True, registered=True,
+            ) as operation:
+                evaluate_all = "all" in (request.get("allOptions") or [])
+                size = request.get("size")
+                if not evaluate_all and (
+                    size is None or isinstance(size, bool) or int(size) != size
+                ):
+                    raise ValueError("Enter a whole-number sample size.")
+                saved = evaluate_rerank(
+                    project, request["query"],
+                    request.get("custom") if request.get("model") == "custom" else request.get("model"),
+                    revision=request.get("revision"),
+                    sample_size=None if evaluate_all else int(size), operation=operation,
+                )
+        except OperationCancelled:
+            return {"id": operation_id, "status": "Reranking canceled. Previous results retained."}
+        except WorkingBusy as error:
+            return {"id": operation_id, "status": str(error)}
+        except Exception as error:
+            return {"id": operation_id, "status": f"Reranking unavailable: {error}"}
+        selector = {key: saved[key] for key in ("method", "query", "model_id", "result_id")}
+        return {"id": operation_id, "selector": selector, "status": ""}
+
+    app.clientside_callback(
+        """function(outcome, request) {
+            const no = window.dash_clientside.no_update;
+            if (!outcome) return [no, no, no, no, no];
+            void window.gecoWorking.finish(outcome.id);
+            if (!request || outcome.id !== request.id) return [no, no, no, no, no];
+            if (!outcome.selector) return [no, no, no, outcome.status, outcome.id];
+            return [outcome.selector, null, {display: "none"}, "", outcome.id];
+        }""",
+        Output("semantic-active-query", "data", allow_duplicate=True),
+        Output("topic-model-selector", "value", allow_duplicate=True),
+        Output("rerank-modal", "style", allow_duplicate=True),
+        Output("rerank-run-status", "children", allow_duplicate=True),
+        Output("rerank-work-finish", "data"),
+        Input("rerank-work-outcome", "data"),
+        State("rerank-work-request", "data"),
+        prevent_initial_call=True,
+    )
+
+    @app.callback(
+        Output("rerank-modal", "style", allow_duplicate=True),
+        Output("rerank-run-status", "children", allow_duplicate=True),
+        Input("rerank-cancel", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def close_rerank_modal(click):
+        return {"display": "none"}, ""
 
     @app.callback(
         Output("semantic-result-candidate", "data"),
@@ -2222,6 +2398,32 @@ def create_app(
     )
     def display_active_semantic(query, geometry_id):
         """Compute a candidate; the browser alone may commit current results."""
+        if isinstance(query, dict) and query.get("method") == "rerank":
+            candidate = {key: query.get(key) for key in ("method", "query", "model_id", "result_id")}
+            try:
+                saved = project.saved_semantic_searches.find_rerank(
+                    query["query"], query["model_id"], expected_result_id=int(query["result_id"]),
+                )
+                if saved is None:
+                    raise ValueError("Saved reranking was deleted or replaced.")
+                vector = np.full(saved["unit_count"], np.nan)
+                vector[saved["positions"]] = saved["scores"]
+                dense = vector.tolist()
+                rid = saved["result_id"]
+                token = f"rerank.{rid}.{_semantic_vector_digest(dense)}"
+                with semantic_vector_lock:
+                    if token not in semantic_vectors:
+                        semantic_vectors[token] = (saved["query"], saved["model_id"], rid, dense)
+                        semantic_vector_order.append(token)
+                        while len(semantic_vector_order) > 8:
+                            semantic_vectors.pop(semantic_vector_order.popleft(), None)
+                return {**candidate, "token": token, "source_revision": saved["source_revision"],
+                        "bounds": [min(saved["scores"]), max(saved["scores"])],
+                        "status": (f"Reranking · {saved['model_id']} · "
+                                   f"{len(saved['scores']):,}/{saved['unit_count']:,} observations scored"),
+                        "range": None}
+            except (KeyError, TypeError, ValueError) as error:
+                return {**candidate, "status": f"Reranking unavailable: {error}", "range": None}
         clean = str(query or "").strip()
         if not clean:
             return {"query": "", "geometry_id": geometry_id, "scores": {}, "status": "", "range": None}
@@ -2234,19 +2436,22 @@ def create_app(
                     "status": "This geometry does not support semantic query transformation.",
                     "range": None}
         cache = project.saved_semantic_searches
-        qid = cache.query_id(clean)
-        if qid is None:
+        identity = cache.cosine_identity(clean)
+        if identity is None:
             return {"query": clean, "geometry_id": geometry_id, "scores": {},
                     "status": "This saved query is unavailable.", "range": None}
+        qid, generation = identity
         try:
-            cached = cache.find(clean, int(geometry_id), expected_query_id=qid)
+            cached = cache.find(clean, int(geometry_id), expected_query_id=qid,
+                                expected_generation=generation)
         except ValueError:
             cached = None
         if cached is None:
             try:
                 computed = project.semantic_search(clean, geometry_names=[str(selected["name"])])
                 scores = computed[str(selected["name"])]
-                cache.store(clean, int(geometry_id), scores, expected_query_id=qid)
+                cache.store(clean, int(geometry_id), scores, expected_query_id=qid,
+                            expected_generation=generation)
             except (ValueError, KeyError, ConfigurationError, OSError) as error:
                 return {"query": clean, "geometry_id": geometry_id, "scores": {},
                         "status": f"Semantic search unavailable: {error}", "range": None}
@@ -2261,7 +2466,7 @@ def create_app(
             scores = cached["scores"]
             current_range = cached["range"]
         # A query deleted after reading the cache must not be displayed.
-        if cache.query_id(clean) != qid:
+        if cache.cosine_identity(clean) != identity:
             return {"query": clean, "geometry_id": geometry_id, "scores": {},
                     "status": "This saved query was deleted.", "range": None}
         retained_scores = [float(value) for value in scores]
@@ -2275,21 +2480,33 @@ def create_app(
             [float(min(retained_scores)), float(max(retained_scores))]
             if retained_scores else None
         )
-        return {"query": clean, "geometry_id": int(geometry_id), "query_id": qid,
+        return {"query": clean, "geometry_id": int(geometry_id), "query_id": qid, "cosine_generation": generation,
                 "token": token, "bounds": bounds, "status": "",
                 "range": current_range}
 
     app.clientside_callback(
-        """function(candidate, query, geometryId, currentColorMode) {
+        """function(candidate, query, geometryId, currentColorMode, currentScores) {
             const no = window.dash_clientside.no_update;
-            if (!candidate || String(candidate.query || "") !== String(query || "").trim()
+            if (!candidate) return [no, no, no, no, no];
+            const rerank = query && typeof query === "object" && query.method === "rerank";
+            if (rerank) {
+                if (candidate.method !== "rerank" || candidate.query !== query.query ||
+                    candidate.model_id !== query.model_id || candidate.result_id !== query.result_id)
+                    return [no, no, no, no, no];
+                if (candidate.token && currentScores && currentScores.token === candidate.token)
+                    return [no, no, no, no, no];
+            } else if (candidate.method === "rerank" ||
+                String(candidate.query || "") !== String(query || "").trim()
                 || String(candidate.geometry_id) !== String(geometryId)) {
                 return [no, no, no, no, no];
             }
             const payload = candidate.token
-                ? {query: candidate.query, geometry_id: candidate.geometry_id,
-                   query_id: candidate.query_id, token: candidate.token,
-                   bounds: candidate.bounds}
+                ? (rerank ? {method: "rerank", query: candidate.query, model_id: candidate.model_id,
+                    result_id: candidate.result_id, token: candidate.token, bounds: candidate.bounds,
+                    source_revision: candidate.source_revision}
+                    : {query: candidate.query, geometry_id: candidate.geometry_id,
+                       query_id: candidate.query_id, cosine_generation: candidate.cosine_generation,
+                       token: candidate.token, bounds: candidate.bounds})
                 : {};
             // Clearing the semantic query when selecting a Topic Model must not
             // undo topic coloring. Only an active semantic color or an attempted
@@ -2309,8 +2526,19 @@ def create_app(
         State("semantic-active-query", "data"),
         State("geometry-dropdown", "value"),
         State("topic-color-mode", "data"),
+        State("semantic-scores-store", "data"),
         prevent_initial_call=True,
     )
+
+    @app.callback(
+        Output("nav-most-similar", "children"),
+        Output("nav-least-similar", "children"),
+        Input("semantic-active-query", "data"),
+    )
+    def semantic_navigation_labels(active):
+        if isinstance(active, dict) and active.get("method") == "rerank":
+            return "Most relevant", "Least relevant"
+        return "Most similar", "Least similar"
 
     @app.callback(
         Output("semantic-range-slider", "min"),
@@ -2325,12 +2553,14 @@ def create_app(
         Input("geometry-dropdown", "value"),
         Input("semantic-active-query", "data"),
         Input("desired-semantic-range-store", "data"),
+        State("semantic-range-slider", "value"),
     )
     def update_semantic_range(
         all_scores: dict[str, Any] | None,
         geometry_id: int | None,
         active_query: str | None,
         desired_range: list[float] | None,
+        current_range: list[float] | None = None,
     ) -> tuple[
         float,
         float,
@@ -2349,11 +2579,18 @@ def create_app(
         if not scores:
             return 0.0, 1.0, 0.001, [0.0, 1.0], {}, hidden, hidden, hidden
         values = np.asarray(scores, dtype=float)
+        if not np.isfinite(values).any():
+            return 0.0, 1.0, 0.001, [0.0, 1.0], {}, hidden, hidden, hidden
         lower = float(np.nanmin(values))
         upper = float(np.nanmax(values))
         if np.isclose(lower, upper):
             upper = lower + 1e-9
         selected = [lower, upper]
+        # A geometry switch does not change a geometry-independent rerank.
+        # Use the slider's current value rather than the original loaded range.
+        if (isinstance(active_query, dict) and current_range is not None
+                and callback_context.triggered_id == "geometry-dropdown"):
+            desired_range = current_range
         if desired_range and len(desired_range) == 2:
             requested_lower = max(lower, min(upper, float(desired_range[0])))
             requested_upper = max(lower, min(upper, float(desired_range[1])))
@@ -2916,6 +3153,7 @@ def create_app(
             seen_unit_ids=seen,
             focal_unit_id=int(focal_unit_id) if focal_unit_id is not None else None,
             semantic_scores=page_semantic if selected_color_mode == "semantic" else None,
+            semantic_method="rerank" if isinstance(active_query, dict) else "cosine",
             topic_colors=page_topics.colors if page_topics is not None else None,
             geometry_name=str(geometry_record["name"]),
             view_name=str(view["name"]),
@@ -3165,14 +3403,15 @@ def create_app(
                 candidates = [
                     index
                     for index, unit_id_value in enumerate(page_ids.tolist())
-                    if bool(page_eligible[index]) and int(unit_id_value) not in seen
+                    if bool(page_eligible[index]) and np.isfinite(page_scores[index])
+                    and int(unit_id_value) not in seen
                 ]
                 if not candidates:
                     qualifier = "new " if avoid_seen else ""
                     return (
                         no_update,
                         no_update,
-                        f"No {qualifier}unit satisfies the current page and filters.",
+                        f"No {qualifier}scored unit satisfies the current page and filters.",
                     )
                 selected_index = (
                     max(candidates, key=lambda index: float(page_scores[index]))
@@ -8580,7 +8819,7 @@ def _explore_layout(
                     ),
                     html.Div(
                         [
-                            html.H3(_tooltip_label(html, "Semantic search", "Calculate similarity between search text and other units using the selected geometry. Requires support for new translations."), className="control-block-title"),
+                            html.H3(_tooltip_label(html, "Semantic search", "Cosine similarity requires a geometry supporting new translations. Reranking scores query-document pairs independently of geometry."), className="control-block-title"),
                             html.Div(
                                 [
                                     html.Div(
@@ -8596,6 +8835,10 @@ def _explore_layout(
                                             html.Button("Load", id="semantic-load-open", n_clicks=0),
                                         ],
                                         className="inline-controls semantic-query-row",
+                                    ),
+                                    dcc.Checklist(
+                                        id="semantic-rerank-option", value=[], inline=True,
+                                        options=[{"label": "Use reranking model", "value": "rerank"}],
                                     ),
                                     dcc.Loading(
                                         id="semantic-search-loading",
@@ -13166,9 +13409,14 @@ def _geometry_overlay_frame(figure: go.Figure) -> dict[str, Any] | None:
     if names != EXPLORE_TRACE_NAMES:
         return None
     data: list[dict[str, Any]] = []
-    for index, trace in enumerate(figure.data[:4]):
+    base_indices = {EXPLORE_FILTERED_TRACE_INDEX, EXPLORE_ELIGIBLE_TRACE_INDEX}
+    traces = figure.data[:4]
+    if len(figure.data) > 4 and figure.data[4].name == "Unscored":
+        traces = figure.data[:5]
+        base_indices.add(4)
+    for index, trace in enumerate(traces):
         row: dict[str, Any] = {"name": trace.name}
-        if index in {EXPLORE_FILTERED_TRACE_INDEX, EXPLORE_ELIGIBLE_TRACE_INDEX}:
+        if index in base_indices:
             for field in ("x", "y", "customdata", "hovertext"):
                 value = getattr(trace, field)
                 row[field] = list(value) if value is not None else []
@@ -13193,7 +13441,10 @@ def _geometry_overlay_payload(
         return None
 
     visible: list[tuple[int, Any, Any, Any]] = []
-    for trace_index in (EXPLORE_FILTERED_TRACE_INDEX, EXPLORE_ELIGIBLE_TRACE_INDEX):
+    base_indices = [EXPLORE_FILTERED_TRACE_INDEX, EXPLORE_ELIGIBLE_TRACE_INDEX]
+    if len(data) > 4 and data[4].get("name") == "Unscored":
+        base_indices.append(4)
+    for trace_index in base_indices:
         trace = data[trace_index]
         xs = list(trace.get("x") or [])
         ys = list(trace.get("y") or [])
@@ -13695,3 +13946,44 @@ def launch_app(
     server.start()
     _display_local_browser_url(host, server.port)
     return server
+
+
+def _rerank_modal(project, *, html, dcc):
+    """Configuration is draft-only until explicit Run."""
+    from geometric_coder.reranking import RERANK_MODELS
+
+    total = project.database.unit_count()
+    options = [
+        {"label": f"{model} · {params} parameters · {tokens:,} tokens · {languages}",
+         "value": model}
+        for model, params, tokens, languages in RERANK_MODELS
+    ] + [{"label": "Custom Hugging Face model", "value": "custom"}]
+    return html.Div([
+        dcc.Store(id="rerank-submitted-query", data=None),
+        dcc.Store(id="rerank-work-request", data=None),
+        dcc.Store(id="rerank-work-outcome", data=None),
+        dcc.Store(id="rerank-work-finish", data=None),
+        html.Div([
+            html.H2("Reranking"),
+            html.P(id="rerank-query-preview"),
+            html.Label("Model"),
+            dcc.Dropdown(id="rerank-model", options=options, value=options[0]["value"], clearable=False),
+            dcc.Input(id="rerank-custom-model", type="text", placeholder="owner/model",
+                      style={"display": "none"}),
+            html.Label("Revision (optional)"),
+            dcc.Input(id="rerank-revision", type="text", placeholder="Commit SHA, tag or branch"),
+            html.Label(f"Random sample size (1–{total:,})"),
+            dcc.Input(id="rerank-sample-size", type="number", min=1, max=max(1, total),
+                      step=1, value=min(1000, total)),
+            dcc.Checklist(id="rerank-all", options=[{"label": "Evaluate all observations", "value": "all"}],
+                          value=[]),
+            html.P("Runtime depends on model size, token length, sample size and hardware. "
+                   "Models score atomic observation texts; unscored observations remain unscored.",
+                   className="modal-help"),
+            html.Div(id="rerank-run-status", role="status", className="control-status"),
+            html.Div([
+                html.Button("Cancel", id="rerank-cancel", n_clicks=0),
+                html.Button("Run", id="rerank-run", n_clicks=0, disabled=total == 0, className="primary-action"),
+            ], className="modal-actions"),
+        ], className="modal-card"),
+    ], id="rerank-modal", className="modal-overlay", style={"display": "none"})
