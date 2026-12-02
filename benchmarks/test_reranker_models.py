@@ -41,13 +41,12 @@ def test_qwen_long_input_suffix_and_inference():
     assert "LogitScore" in runtime_provenance(model)["scoring_modules"]
     assert model.max_length == 32768
     short = model.preprocess([(query, "Paris is the capital of France.")], prompt=prompt)
-    # The suffix starts at the end-of-user marker, not in document content.
-    # Derive it from the pinned revision's published chat template.
-    suffix = model.tokenizer.encode(
-        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n\n",
-        add_special_tokens=False,
+    # Exact scoring suffix of the pinned tokenizer/template, independently
+    # observed on the short pair. Jinja removes the final template newline.
+    suffix = [151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]
+    assert model.tokenizer.decode(suffix, skip_special_tokens=False) == (
+        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     )
-    assert suffix
     assert short["input_ids"][0, -len(suffix):].tolist() == suffix
     long_doc = "Paris is the capital of France. " + " irrelevant" * 40000
     full = model.preprocess([(query, long_doc)], prompt=prompt)
