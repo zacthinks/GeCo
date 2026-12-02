@@ -114,6 +114,15 @@ class SavedSemanticSearches:
             ).fetchone()
         return int(row[0]) if row is not None else None
 
+    def cosine_identity(self, query: str) -> tuple[int, int] | None:
+        """Capture both shared query identity and its cosine registration generation."""
+        with self.project.database.connect() as con:
+            row = con.execute(
+                "SELECT query_id, cosine_generation FROM semantic_queries "
+                "WHERE query=? AND cosine_registered=1", (str(query).strip(),),
+            ).fetchone()
+        return (int(row[0]), int(row[1])) if row is not None else None
+
     def queries(self) -> list[dict[str, Any]]:
         with self.project.database.connect() as con:
             return [dict(x) for x in con.execute(
@@ -130,15 +139,18 @@ class SavedSemanticSearches:
                 raise KeyError(f"Unknown saved query: {query_id}")
 
     def find(self, query: str, geometry_id: int, *,
-             expected_query_id: int | None = None) -> dict[str, Any] | None:
+             expected_query_id: int | None = None,
+             expected_generation: int | None = None) -> dict[str, Any] | None:
         clean = str(query).strip()
         with self.project.database.connect() as con:
             row = con.execute(
                 """SELECT r.*, q.query FROM semantic_search_results r
                    JOIN semantic_queries q ON q.query_id=r.query_id
                    WHERE q.query=? AND r.method='cosine' AND r.geometry_id=?
-                   AND (? IS NULL OR q.query_id=?)""",
-                (clean, int(geometry_id), expected_query_id, expected_query_id),
+                   AND (? IS NULL OR q.query_id=?)
+                   AND (? IS NULL OR q.cosine_generation=?) AND q.cosine_registered=1""",
+                (clean, int(geometry_id), expected_query_id, expected_query_id,
+                 expected_generation, expected_generation),
             ).fetchone()
         if row is None:
             return None
@@ -161,7 +173,8 @@ class SavedSemanticSearches:
 
     def store(self, query: str, geometry_id: int, scores: Sequence[float],
               range_values: Sequence[float] | None = None, *,
-              expected_query_id: int | None = None) -> int:
+              expected_query_id: int | None = None,
+              expected_generation: int | None = None) -> int:
         signature, count, _ = self._signature(int(geometry_id))
         vector = np.asarray(scores, dtype=np.float64)
         if vector.ndim != 1 or vector.size != count or not np.isfinite(vector).all():
@@ -176,6 +189,9 @@ class SavedSemanticSearches:
                 raise ValueError("Invalid saved similarity range.")
         blob = zlib.compress(vector.astype("<f8", copy=False).tobytes())
         with self.project.database.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            if expected_generation is not None and expected_query_id is None:
+                raise ValueError("A cosine generation requires a query ID.")
             if expected_query_id is None:
                 # The programmatic API may create an automatically saved query.
                 con.execute(
@@ -191,8 +207,9 @@ class SavedSemanticSearches:
                 # UI requests capture query identity *before* computation.
                 # If deletion won the race, never register a replacement row.
                 row = con.execute(
-                    "SELECT query_id FROM semantic_queries WHERE query_id=? AND query=? AND cosine_registered=1",
-                    (int(expected_query_id), clean),
+                    "SELECT query_id FROM semantic_queries WHERE query_id=? AND query=? "
+                    "AND cosine_registered=1 AND (? IS NULL OR cosine_generation=?)",
+                    (int(expected_query_id), clean, expected_generation, expected_generation),
                 ).fetchone()
                 if row is None:
                     raise KeyError("Semantic search was deleted while calculating scores.")
@@ -398,7 +415,8 @@ class SavedSemanticSearches:
         with self.project.database.connect() as con:
             con.execute("BEGIN IMMEDIATE")
             changed = con.execute(
-                "UPDATE semantic_queries SET cosine_registered=0 WHERE query_id=? AND cosine_registered=1",
+                "UPDATE semantic_queries SET cosine_registered=0, cosine_generation=cosine_generation+1 "
+                "WHERE query_id=? AND cosine_registered=1",
                 (int(query_id),),
             )
             if changed.rowcount != 1:

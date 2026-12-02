@@ -794,18 +794,20 @@ def create_app(
             return _current_semantic_scores(payload, query, geometry_id)
         try:
             expected_query_id = int(payload["query_id"])
+            expected_generation = int(payload.get("cosine_generation", 0))
         except (KeyError, TypeError, ValueError):
             return {}
         # Check identity even on a cache hit: a deleted query must never be
         # revived by an older browser tab or a later query with the same text.
-        if project.saved_semantic_searches.query_id(clean) != expected_query_id:
+        if project.saved_semantic_searches.cosine_identity(clean) != (expected_query_id, expected_generation):
             return {}
         with semantic_vector_lock:
             retained = semantic_vectors.get(token)
         if retained is None:
             try:
                 restored = project.saved_semantic_searches.find(
-                    clean, int(geometry_id), expected_query_id=expected_query_id
+                    clean, int(geometry_id), expected_query_id=expected_query_id,
+                    expected_generation=expected_generation
                 )
             except (ValueError, KeyError, ConfigurationError):
                 return {}
@@ -2392,7 +2394,8 @@ def create_app(
                             semantic_vectors.pop(semantic_vector_order.popleft(), None)
                 return {**candidate, "token": token, "source_revision": saved["source_revision"],
                         "bounds": [min(saved["scores"]), max(saved["scores"])],
-                        "status": f"{len(saved['scores']):,}/{saved['unit_count']:,} observations scored",
+                        "status": (f"Reranking · {saved['model_id']} · "
+                                   f"{len(saved['scores']):,}/{saved['unit_count']:,} observations scored"),
                         "range": None}
             except (KeyError, TypeError, ValueError) as error:
                 return {**candidate, "status": f"Reranking unavailable: {error}", "range": None}
@@ -2408,19 +2411,22 @@ def create_app(
                     "status": "This geometry does not support semantic query transformation.",
                     "range": None}
         cache = project.saved_semantic_searches
-        qid = cache.query_id(clean)
-        if qid is None:
+        identity = cache.cosine_identity(clean)
+        if identity is None:
             return {"query": clean, "geometry_id": geometry_id, "scores": {},
                     "status": "This saved query is unavailable.", "range": None}
+        qid, generation = identity
         try:
-            cached = cache.find(clean, int(geometry_id), expected_query_id=qid)
+            cached = cache.find(clean, int(geometry_id), expected_query_id=qid,
+                                expected_generation=generation)
         except ValueError:
             cached = None
         if cached is None:
             try:
                 computed = project.semantic_search(clean, geometry_names=[str(selected["name"])])
                 scores = computed[str(selected["name"])]
-                cache.store(clean, int(geometry_id), scores, expected_query_id=qid)
+                cache.store(clean, int(geometry_id), scores, expected_query_id=qid,
+                            expected_generation=generation)
             except (ValueError, KeyError, ConfigurationError, OSError) as error:
                 return {"query": clean, "geometry_id": geometry_id, "scores": {},
                         "status": f"Semantic search unavailable: {error}", "range": None}
@@ -2435,7 +2441,7 @@ def create_app(
             scores = cached["scores"]
             current_range = cached["range"]
         # A query deleted after reading the cache must not be displayed.
-        if cache.query_id(clean) != qid:
+        if cache.cosine_identity(clean) != identity:
             return {"query": clean, "geometry_id": geometry_id, "scores": {},
                     "status": "This saved query was deleted.", "range": None}
         retained_scores = [float(value) for value in scores]
@@ -2449,7 +2455,7 @@ def create_app(
             [float(min(retained_scores)), float(max(retained_scores))]
             if retained_scores else None
         )
-        return {"query": clean, "geometry_id": int(geometry_id), "query_id": qid,
+        return {"query": clean, "geometry_id": int(geometry_id), "query_id": qid, "cosine_generation": generation,
                 "token": token, "bounds": bounds, "status": "",
                 "range": current_range}
 
@@ -2474,7 +2480,8 @@ def create_app(
                     result_id: candidate.result_id, token: candidate.token, bounds: candidate.bounds,
                     source_revision: candidate.source_revision}
                     : {query: candidate.query, geometry_id: candidate.geometry_id,
-                       query_id: candidate.query_id, token: candidate.token, bounds: candidate.bounds})
+                       query_id: candidate.query_id, cosine_generation: candidate.cosine_generation,
+                       token: candidate.token, bounds: candidate.bounds})
                 : {};
             // Clearing the semantic query when selecting a Topic Model must not
             // undo topic coloring. Only an active semantic color or an attempted
@@ -2521,12 +2528,14 @@ def create_app(
         Input("geometry-dropdown", "value"),
         Input("semantic-active-query", "data"),
         Input("desired-semantic-range-store", "data"),
+        State("semantic-range-slider", "value"),
     )
     def update_semantic_range(
         all_scores: dict[str, Any] | None,
         geometry_id: int | None,
         active_query: str | None,
         desired_range: list[float] | None,
+        current_range: list[float] | None = None,
     ) -> tuple[
         float,
         float,
@@ -2552,6 +2561,11 @@ def create_app(
         if np.isclose(lower, upper):
             upper = lower + 1e-9
         selected = [lower, upper]
+        # A geometry switch does not change a geometry-independent rerank.
+        # Use the slider's current value rather than the original loaded range.
+        if (isinstance(active_query, dict) and current_range is not None
+                and callback_context.triggered_id == "geometry-dropdown"):
+            desired_range = current_range
         if desired_range and len(desired_range) == 2:
             requested_lower = max(lower, min(upper, float(desired_range[0])))
             requested_upper = max(lower, min(upper, float(desired_range[1])))
@@ -13350,9 +13364,14 @@ def _geometry_overlay_frame(figure: go.Figure) -> dict[str, Any] | None:
     if names != EXPLORE_TRACE_NAMES:
         return None
     data: list[dict[str, Any]] = []
-    for index, trace in enumerate(figure.data[:4]):
+    base_indices = {EXPLORE_FILTERED_TRACE_INDEX, EXPLORE_ELIGIBLE_TRACE_INDEX}
+    traces = figure.data[:4]
+    if len(figure.data) > 4 and figure.data[4].name == "Unscored":
+        traces = figure.data[:5]
+        base_indices.add(4)
+    for index, trace in enumerate(traces):
         row: dict[str, Any] = {"name": trace.name}
-        if index in {EXPLORE_FILTERED_TRACE_INDEX, EXPLORE_ELIGIBLE_TRACE_INDEX}:
+        if index in base_indices:
             for field in ("x", "y", "customdata", "hovertext"):
                 value = getattr(trace, field)
                 row[field] = list(value) if value is not None else []
@@ -13377,7 +13396,10 @@ def _geometry_overlay_payload(
         return None
 
     visible: list[tuple[int, Any, Any, Any]] = []
-    for trace_index in (EXPLORE_FILTERED_TRACE_INDEX, EXPLORE_ELIGIBLE_TRACE_INDEX):
+    base_indices = [EXPLORE_FILTERED_TRACE_INDEX, EXPLORE_ELIGIBLE_TRACE_INDEX]
+    if len(data) > 4 and data[4].get("name") == "Unscored":
+        base_indices.append(4)
+    for trace_index in base_indices:
         trace = data[trace_index]
         xs = list(trace.get("x") or [])
         ys = list(trace.get("y") or [])

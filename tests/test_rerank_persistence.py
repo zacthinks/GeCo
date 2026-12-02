@@ -127,3 +127,24 @@ def test_v22_preserves_bytes_identity_and_high_water_mark(project):
     assert saved.find("q", gid)["range"] == [.1, .2]
     assert saved.store_rerank(saved.capture_rerank("q", "org/model"),
                               [0], [1.], provenance={}) > 100
+
+
+def test_cosine_delete_reregister_preserves_rerank_but_rejects_old_generation(project):
+    cache = project.saved_semantic_searches
+    gid = geometry(project, "a")
+    qid = cache.store("q", gid, [.1, .2, .3])
+    rid = cache.store_rerank(cache.capture_rerank("q", "org/model"), [1], [2.], provenance={})
+    identity = cache.cosine_identity("q")
+    cache.delete_cosine(qid)
+    assert cache.cosine_identity("q") is None
+    assert cache.register("q") == qid
+    assert cache.cosine_identity("q") == (qid, identity[1] + 1)
+    with pytest.raises(KeyError, match="deleted"):
+        cache.store("q", gid, [.9, .9, .9], expected_query_id=qid,
+                    expected_generation=identity[1])
+    assert cache.find("q", gid) is None
+    cache.store("q", gid, [.3, .2, .1], expected_query_id=qid,
+                expected_generation=identity[1] + 1)
+    assert cache.find("q", gid, expected_query_id=qid,
+                      expected_generation=identity[1]) is None
+    assert cache.find_rerank("q", "org/model")["result_id"] == rid

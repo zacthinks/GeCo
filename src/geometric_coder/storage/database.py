@@ -1014,6 +1014,10 @@ def _migrate_22_to_23(connection: sqlite3.Connection) -> None:
             "ALTER TABLE semantic_queries ADD COLUMN cosine_registered INTEGER NOT NULL "
             "DEFAULT 1 CHECK (cosine_registered IN (0, 1))"
         )
+    if "cosine_generation" not in query_columns:
+        connection.execute(
+            "ALTER TABLE semantic_queries ADD COLUMN cosine_generation INTEGER NOT NULL DEFAULT 0"
+        )
     columns = {r["name"] for r in connection.execute("PRAGMA table_info(semantic_search_results)")}
     # Tests that simulate historical schemas may retain unrelated current tables.
     if "method" not in columns:

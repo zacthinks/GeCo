@@ -29,3 +29,20 @@ def test_partial_scores_are_not_negative_matches_or_navigation_candidates():
     assert fig.data[4].name == "Unscored"
     assert fig.data[4].marker.color == "#111111"
     assert fig.data[1].marker.colorbar.title.text == "Reranking score"
+
+
+def test_unscored_points_survive_incremental_overlay_patch():
+    from geometric_coder.ui.app import _geometry_overlay_frame, _geometry_overlay_payload
+    figure = build_geometry_figure(
+        coordinates=np.array([[0, 0], [1, 1], [2, 2]]),
+        units=[{"unit_id": i, "user_key": {"id": i}} for i in [17, 8, 91]],
+        eligible=[True, True, False], semantic_scores=[0., np.nan, -2.],
+        semantic_method="rerank",
+    )
+    frame = _geometry_overlay_frame(figure)
+    patch = _geometry_overlay_payload(frame, seen_unit_ids={8, 91}, focal_unit_id=8)
+    assert set(patch) == {2, 3}
+    assert set(patch[2]["customdata"]) == {8, 91}
+    assert patch[3]["customdata"] == [8]
+    assert patch[3]["x"] == [1]
+    assert patch[3]["y"] == [1]

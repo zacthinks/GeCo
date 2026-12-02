@@ -25,13 +25,13 @@ from geometric_coder.ui.text_geometry import (
 # Small curated discovery list; model execution remains TeAL-owned. Use cosine
 # variants for Multi-QA because GeCo's semantic search compares cosine scores.
 SENTENCE_TRANSFORMER_PRESETS = [
-    {"label": "General · All MiniLM L12 · 33.4M params · 256 tokens · English · 384d",
+    {"label": "General · All MiniLM L12 · 33.4M params · 128 tokens · English · 384d",
      "value": "sentence-transformers/all-MiniLM-L12-v2"},
     {"label": "General · All MiniLM L6 · 22.7M params · 256 tokens · English · 384d",
      "value": "sentence-transformers/all-MiniLM-L6-v2"},
     {"label": "General · All MPNet Base · ~109M params · 384 tokens · English · 768d",
      "value": "sentence-transformers/all-mpnet-base-v2"},
-    {"label": "General · All DistilRoBERTa · 82.1M params · 128 tokens · English · 768d",
+    {"label": "General · All DistilRoBERTa · 82.1M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/all-distilroberta-v1"},
     {"label": "Search / Q&A · Multi-QA MPNet · ~109M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/multi-qa-mpnet-base-cos-v1"},
