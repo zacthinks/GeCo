@@ -829,6 +829,9 @@ def create_app(
     app.index_string = _geco_index_string()
     app._geco_execution_device = device
     from geometric_coder.ui.working import install_working_controller
+    from geometric_coder.ui.working_callbacks import (
+        consumer_operation, progress_kwargs, working_callback,
+    )
 
     install_working_controller(app)
     if device is not None:
@@ -876,6 +879,7 @@ def create_app(
                 target_components={
                     "semantic-result-candidate": "data",
                     "view-refresh-store": "data",
+                    "topic-create-status": "children",
                     "focus-refresh-store": "data",
                     "explore-code-status": "children",
                     "focus-annotation-status": "children",
@@ -1669,7 +1673,7 @@ def create_app(
 
         return controls_for(common), controls_for(advanced), ({"display": "block"} if advanced else {"display": "none"})
 
-    @app.callback(
+    @working_callback(app,
         Output("topic-model-refresh-store", "data", allow_duplicate=True),
         Output("topic-create-status", "children"),
         Input("topic-create-submit", "n_clicks"),
@@ -1687,15 +1691,16 @@ def create_app(
         algorithm: str | None, values: list[Any], ids: list[dict[str, str]],
         revision: int | None,
     ) -> tuple[Any, str]:
-        del clicks
         if geometry is None:
             return no_update, "Choose a registered geometry."
         params = {item["name"]: value for item, value in zip(ids, values, strict=True)}
         try:
-            result = create_topic_model(
-                project, name=name or "", geometry_id=int(geometry),
-                recipe=algorithm or "identity", parameters=params,
-            )
+            with consumer_operation(app, clicks) as operation:
+                result = create_topic_model(
+                    project, name=name or "", geometry_id=int(geometry),
+                    recipe=algorithm or "identity", parameters=params,
+                    **progress_kwargs(operation),
+                )
         except Exception as exc:
             return no_update, f"Topic Model creation failed: {exc}"
         return int(revision or 0) + 1, (

@@ -163,6 +163,7 @@ def create_text_geometry(
     binary: bool = False,
     normalize: bool = False,
     truncation: str = "error",
+    progress: Any = None,
 ) -> TextGeometryResult:
     """Build a TeAL numerical artifact and link it as a GeCo geometry.
 
@@ -207,6 +208,8 @@ def create_text_geometry(
             raise ValueError("Truncation must be error or truncate.")
 
     from text_analysis_lab.core.project import Project
+    if progress is not None:
+        progress("Opening linked text source")
     with Project.open(path) as teal:
         teal.catalog.validate_artifact_alias(clean)
         linked, source = _linked_text_source(teal, coder)
@@ -218,7 +221,11 @@ def create_text_geometry(
                 raise ConfigurationError("The linked source text field is missing.")
             if method == "sentence_transformer":
                 from text_analysis_lab.translators import SentenceTransformerEncoder
+                if progress is not None:
+                    progress("Resolving model revision")
                 resolved_commit = _resolve_hf_model_commit(str(model), revision)
+                if progress is not None:
+                    progress("Encoding source texts in TeAL")
                 output = teal.translate(
                     SentenceTransformerEncoder(
                         model=str(model), revision=resolved_commit,
@@ -249,6 +256,8 @@ def create_text_geometry(
                     sentence_key, token_key = _distinct_spacy_keys(
                         list(source.primary_key) + list(source.get_data_columns())
                     )
+                    if progress is not None:
+                        progress("Tokenizing source texts in TeAL")
                     parsed = teal.translate(
                         SpacyTranslator(
                             model=str(model), text_field=text_field,
@@ -262,6 +271,8 @@ def create_text_geometry(
                     tokens = parsed["tokens"]
                 from text_analysis_lab.core.errors import ArtifactError
                 try:
+                    if progress is not None:
+                        progress("Building document-term matrix in TeAL")
                     output = teal.translate(
                         ArtifactCountVectorizer(
                             field=token_field,
@@ -288,6 +299,8 @@ def create_text_geometry(
                         f"filters ({required or 'none'}) may exclude all tokens."
                         + tip
                     ) from exc
+            if progress is not None:
+                progress("Validating and registering text geometry")
             if getattr(output.artifact_type, "value", None) not in {
                 "dense_matrix", "sparse_matrix"
             }:
