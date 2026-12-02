@@ -43,12 +43,23 @@ def semantic_score_bounds(scores: Sequence[float] | np.ndarray) -> tuple[float, 
 
 def semantic_score_labels(values: Sequence[float]) -> list[str]:
     """Keep familiar labels, increasing precision until distinct ticks differ."""
+    # Distinct rounded labels alone are insufficient near a rounding boundary.
+    # Keep rounding error small relative to the nearest displayed tick spacing.
+    gap = min((b - a for a, b in zip(values, values[1:])), default=math.inf)
+    tolerance = min(0.0005, gap / 100)
+
+    def accurate(labels: list[str]) -> bool:
+        return len(set(labels)) == len(values) and all(
+            abs(float(label) - value) <= tolerance
+            for label, value in zip(labels, values, strict=True)
+        )
+
     labels = [f"{value:.3f}" for value in values]
-    if len(set(labels)) == len(values) and max(map(len, labels), default=0) <= 12:
+    if max(map(len, labels), default=0) <= 12 and accurate(labels):
         return labels
     for precision in range(4, 18):
         labels = [format(value, f".{precision}g") for value in values]
-        if len(set(labels)) == len(values):
+        if accurate(labels):
             return labels
     return [repr(value) for value in values]
 
@@ -270,7 +281,9 @@ def build_geometry_figure(
         if active_positions.size:
             # Avoid overflow and omit a midpoint that rounds to an endpoint.
             color_mid = color_min / 2.0 + color_max / 2.0
-            ticks = sorted({color_min, color_mid, color_max})
+            ticks = [color_min, color_max]
+            if color_min < color_mid < color_max:
+                ticks.insert(1, color_mid)
             trace.marker.colorbar = {
                 "title": {"text": "Reranking score" if semantic_method == "rerank" else "Cosine similarity", "side": "right"},
                 "tickmode": "array",

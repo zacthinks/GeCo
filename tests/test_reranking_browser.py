@@ -275,6 +275,60 @@ def test_reranking_browser(tmp_path, monkeypatch):
                 assert len(sampled["positions"]) == 3
                 assert sampled["scores"] == [float(i) - 10 for i in sampled["positions"]]
                 assert len(calls) == calls_before + 3
+
+                # Native close-but-distinct scores must survive the actual
+                # default slider callback, map coloring and relevance navigation.
+                # Load a durable fixture; do not run another model evaluation.
+                native = [2.0, 2.0 + 4e-6, 2.0 + 8e-6]
+                cache.store_rerank(cache.capture_rerank("native-narrow", partial_model),
+                                   [0, 2, 4], native, provenance={})
+                calls_before = len(calls)
+                page.wait_for_function("!gecoWorking.busy")
+                page.locator("#page-size").fill("20")
+                page.locator("#page-size").press("Tab")
+                page.locator("#semantic-load-open").click()
+                rows.filter(has_text="native-narrow").get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(page.locator("#semantic-search-status")).to_contain_text(partial_model)
+                map_ready(3, 17)
+                page.wait_for_function(
+                    """bounds => {
+                        const m = document.querySelector('#geometry-map .js-plotly-plot')?.data?.[1]?.marker;
+                        return m?.cmin === bounds[0] && m?.cmax === bounds[1];
+                    }""", arg=[native[0], native[-1]],
+                )
+                unscored_id = int(project.database.unit_rows_at_positions([1])[0]["unit_id"])
+                maximum_id = int(project.database.unit_rows_at_positions([4])[0]["unit_id"])
+                page.evaluate(
+                    "(id) => dash_clientside.set_props('geometry-map', {clickData: {points: [{customdata: id}]}})",
+                    unscored_id,
+                )
+                page.wait_for_function(
+                    """id => document.querySelector('#geometry-map .js-plotly-plot')?.data?.[3]?.customdata?.includes(id)""",
+                    arg=unscored_id,
+                )
+                page.locator("#navigation-new-only input").uncheck()
+                page.locator("#nav-most-similar").click()
+                page.wait_for_function(
+                    """id => document.querySelector('#geometry-map .js-plotly-plot')?.data?.[3]?.customdata?.includes(id)""",
+                    arg=maximum_id,
+                )
+                page.evaluate(
+                    "(value) => dash_clientside.set_props('semantic-range-slider', {value})",
+                    [native[1], native[-1]],
+                )
+                map_ready(2, 17)
+                page.wait_for_function(
+                    """bounds => {
+                        const m = document.querySelector('#geometry-map .js-plotly-plot')?.data?.[1]?.marker;
+                        return m?.cmin === bounds[0] && m?.cmax === bounds[1];
+                    }""", arg=[native[0], native[-1]],
+                )
+                page.evaluate("(id) => dash_clientside.set_props('geometry-dropdown', {value: id})", other_id)
+                page.wait_for_function(
+                    """() => document.querySelector('#geometry-dropdown')?.innerText.includes('other')"""
+                )
+                map_ready(2, 17)
+                assert len(calls) == calls_before
             finally:
                 gate.set()
                 browser.close()

@@ -52,14 +52,17 @@ def test_unscored_points_survive_incremental_overlay_patch():
 
 
 @pytest.mark.parametrize("native", [
+    [2.0, 2.0 + 4e-6, 2.0 + 8e-6],
+    [-2.0, -2.0 + 4e-6, -2.0 + 8e-6],
     [2.0, 2.0 + 4e-10, 2.0 + 8e-10],
-    [-2.0, -2.0 + 4e-10, -2.0 + 8e-10],
+    [0.1234999999, 0.1235000001],
     [1.0, math.nextafter(1.0, math.inf)],
     [0.25, 0.25, 0.25],
     [-3.0],
     [1e20, 1e20],
     [float.fromhex("0x1.fffffffffffffp+1023")],
-], ids=["close-positive", "close-negative", "adjacent-floats", "constant",
+], ids=["close-positive", "close-negative", "below-old-step-floor", "rounding-boundary",
+        "adjacent-floats", "constant",
         "single", "large-constant", "largest-finite-single"])
 def test_native_score_slider_and_colorbar_preserve_extrema(tmp_path, native):
     from geometric_coder.ui.app import create_app
@@ -86,6 +89,8 @@ def test_native_score_slider_and_colorbar_preserve_extrema(tmp_path, native):
     assert selected == [lo, hi]
     assert set(marks) == {lo, hi}
     assert len(set(marks.values())) == 2
+    for value, label in marks.items():
+        assert abs(float(label) - value) <= min(0.0005, (hi - lo) / 100)
 
     units = project.units()
     ids = [int(row["unit_id"]) for row in units]
