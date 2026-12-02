@@ -11,6 +11,7 @@ import pytest
 def test_reranking_browser(tmp_path, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
     from geometric_coder import CountGeometry, GeometricCoder, reranking
+    from geometric_coder.explore import deterministic_page
     from geometric_coder.ui.app import create_app
     from geometric_coder.ui.server import GeCoServer
 
@@ -153,18 +154,45 @@ def test_reranking_browser(tmp_path, monkeypatch):
                 playwright.expect(page.locator("#navigation-status")).to_contain_text("No new scored unit")
                 # Page changes must retain the active model and exclude unscored
                 # observations from relevance navigation.
-                page.evaluate("dash_clientside.set_props('page-size', {value: '5'})")
-                page.wait_for_function(
-                    """() => {
-                        const d = document.querySelector('#geometry-map .js-plotly-plot')?.data;
-                        return d?.[4]?.customdata?.length === 2;
-                    }"""
-                )
-                page.locator("#page-next").click()
-                map_ready(0, 5)
+                page.locator("#page-size").fill("5")
+                page.locator("#page-size").press("Tab")
+                # Page membership is a stable shuffled partition, not
+                # contiguous positions. Check exact point identities as well
+                # as counts on each page, until reaching an entirely unscored page.
+                scored_positions = {0, 2, 4}
+                for index in range(4):
+                    if index:
+                        page.locator("#page-next").click()
+                    positions = set(deterministic_page(
+                        20, page_size=5, page_index=index, seed=0,
+                    ).positions.tolist())
+                    expected_unscored = sorted(
+                        int(row["unit_id"]) for row in project.database.unit_rows_at_positions(
+                            sorted(positions - scored_positions)
+                        )
+                    )
+                    page.wait_for_function(
+                        """ids => {
+                            const d = document.querySelector('#geometry-map .js-plotly-plot')?.data;
+                            return d?.[4]?.name === 'Unscored' &&
+                                JSON.stringify([...d[4].customdata].sort((a,b) => a-b)) === JSON.stringify(ids);
+                        }""", arg=expected_unscored,
+                    )
+                    map_ready(int(2 in positions), len(expected_unscored))
+                    if not positions.intersection(scored_positions):
+                        break
+                else:
+                    pytest.fail("Expected at least one entirely unscored page.")
                 page.locator("#nav-most-similar").click()
                 playwright.expect(page.locator("#navigation-status")).to_contain_text("No new scored unit")
                 assert len(calls) == calls_before
+                # Literal filtering also excludes otherwise eligible unscored points.
+                page.locator("#literal-query").fill("no matching passage")
+                page.locator("#literal-query").press("Tab")
+                map_ready(0, 0)
+                page.locator("#literal-query").fill("")
+                page.locator("#literal-query").press("Tab")
+                map_ready(0, 5)
                 # Failure keeps prior result and active model. Modal cancellation
                 # also preserves the existing range and map.
                 page.locator("#semantic-search-button").click()
@@ -178,6 +206,22 @@ def test_reranking_browser(tmp_path, monkeypatch):
                 page.locator("#rerank-cancel").click()
                 page.locator("#rerank-modal").wait_for(state="hidden")
                 fail.clear()
+                # Explicit clearing does not delete saved searches. A cosine
+                # Load on the queryable geometry must still be cache-first.
+                page.locator("#nav-clear-colors").click()
+                playwright.expect(page.locator("#semantic-search-status")).to_have_text("")
+                page.wait_for_function(
+                    """() => document.querySelector('#geometry-map .js-plotly-plot')?.data?.length === 4"""
+                )
+                page.evaluate("(id) => dash_clientside.set_props('geometry-dropdown', {value: id})", lexical_id)
+                page.wait_for_function(
+                    """() => document.querySelector('#geometry-dropdown')?.innerText.includes('lexical')"""
+                )
+                page.locator("#semantic-load-open").click()
+                rows.filter(has_text="Cosine similarity").get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(page.locator("#nav-most-similar")).to_have_text("Most similar")
+                playwright.expect(page.locator("#semantic-range-wrap")).to_be_visible()
+                assert cache.find("q", lexical_id)["scores"] == np.linspace(0., 1., 20).tolist()
                 # Scoped deletion of the cosine entry leaves both rerank results.
                 page.locator("#semantic-load-open").click()
                 page.once("dialog", lambda dialog: dialog.accept())
@@ -200,6 +244,21 @@ def test_reranking_browser(tmp_path, monkeypatch):
                 rows.get_by_role("button", name="Load", exact=True).click()
                 playwright.expect(page.locator("#semantic-search-status")).to_contain_text("20/20")
                 assert len(calls) == calls_before
+                # Explicit sampled Run evaluates exactly the requested number
+                # of fresh pairs from the atomic corpus (not just the current page).
+                page.wait_for_function("!gecoWorking.busy")
+                page.locator("#semantic-rerank-option input").check()
+                page.locator("#semantic-search-button").click()
+                page.locator("#rerank-all input").uncheck()
+                page.locator("#rerank-sample-size").fill("3")
+                page.locator("#rerank-run").click()
+                page.locator("#rerank-modal").wait_for(state="hidden")
+                playwright.expect(page.locator("#semantic-search-status")).to_contain_text("3/20")
+                sampled = cache.find_rerank("q", model_id)
+                assert sampled["result_id"] != saved["result_id"]
+                assert len(sampled["positions"]) == 3
+                assert sampled["scores"] == [float(i) - 10 for i in sampled["positions"]]
+                assert len(calls) == calls_before + 3
             finally:
                 gate.set()
                 browser.close()

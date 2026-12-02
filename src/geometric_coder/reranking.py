@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 # and language support. Actual effective context is captured at execution.
 RERANK_MODELS = (
     ("cross-encoder/ms-marco-MiniLM-L6-v2", "22.7M", 512, "English"),
-    ("cross-encoder/mmarco-mMiniLMv2-L12-H384-v1", "117M", 512, "15 languages"),
+    ("cross-encoder/mmarco-mMiniLMv2-L12-H384-v1", "~118M", 512, "15 languages"),
     ("Alibaba-NLP/gte-reranker-modernbert-base", "149M", 8192, "English"),
     ("BAAI/bge-reranker-v2-m3", "568M", 8192, "Multilingual"),
     ("Qwen/Qwen3-Reranker-0.6B", "600M", 32768, "100+ languages"),
