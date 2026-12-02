@@ -733,7 +733,9 @@ def test_explore_cards_stretch_equal_height_and_semantic_slider_has_no_hover_too
         'id="semantic-range-wrap",', 1
     )[0]
     assert "tooltip=" not in slider
-    assert "marks=(" in slider
+    # Marks are calculated with the same precision-aware helper as updates.
+    assert "marks=semantic_marks" in slider
+    assert '_semantic_range_controls(bounds, initial_state.get("semantic_range"))' in source
 
 
 def test_semantic_candidate_is_checked_against_current_browser_request() -> None:
