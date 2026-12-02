@@ -828,7 +828,7 @@ def create_app(
     )
     app.index_string = _geco_index_string()
     app._geco_execution_device = device
-    from geometric_coder.ui.working import install_working_controller
+    from geometric_coder.ui.working import install_working_controller, WorkingBusy
     from geometric_coder.ui.working_callbacks import (
         consumer_operation, progress_kwargs, working_callback,
     )
@@ -880,6 +880,7 @@ def create_app(
                     "semantic-result-candidate": "data",
                     "view-refresh-store": "data",
                     "topic-create-status": "children",
+                    "scale-model-train-status": "children",
                     "focus-refresh-store": "data",
                     "explore-code-status": "children",
                     "focus-annotation-status": "children",
@@ -6651,7 +6652,7 @@ def create_app(
             f"classifier-status-badge status-{status.replace('_', '-')}",
         )
 
-    @app.callback(
+    @working_callback(app,
         Output("focus-train-action-status", "children"),
         Output("focus-model-refresh-store", "data", allow_duplicate=True),
         Input("focus-train-active", "n_clicks"),
@@ -6670,7 +6671,6 @@ def create_app(
         tune_values: list[str] | None,
         refresh: int | None,
     ) -> tuple[str, int]:
-        del clicks
         if code_id is None or classifier_spec_id is None:
             return "Select a code and classifier first.", int(refresh or 0)
         train_all = "all" in set(train_scope or [])
@@ -6684,14 +6684,16 @@ def create_app(
             else [int(classifier_spec_id)]
         )
         try:
-            fits = project.train_classifiers(
-                code_id=int(code_id),
-                classifier_spec_ids=spec_ids,
-                tune=tune_hyperparameters,
-                retune_current=tune_hyperparameters,
-                folds=_read_ui_settings(project.project_dir)["cv_folds"],
-            )
-        except (KeyError, ValueError) as error:
+            with consumer_operation(app, clicks) as operation:
+                fits = project.train_classifiers(
+                    code_id=int(code_id),
+                    classifier_spec_ids=spec_ids,
+                    tune=tune_hyperparameters,
+                    retune_current=tune_hyperparameters,
+                    folds=_read_ui_settings(project.project_dir)["cv_folds"],
+                    **progress_kwargs(operation),
+                )
+        except (KeyError, ValueError, WorkingBusy) as error:
             return str(error), int(refresh or 0)
         selections = [dict(fit.get("training_selection", {})) for fit in fits.values()]
         tuned_count = sum(bool(selection.get("tuned")) for selection in selections)
@@ -6757,7 +6759,7 @@ def create_app(
         trainable = str(committee["aggregation"]) in TRAINABLE_COMMITTEE_AGGREGATIONS
         return ({} if trainable else {"display": "none"}), not trainable
 
-    @app.callback(
+    @working_callback(app,
         Output("focus-committee-train-status", "children"),
         Output("focus-model-refresh-store", "data", allow_duplicate=True),
         Input("focus-train-committee", "n_clicks"),
@@ -6774,15 +6776,16 @@ def create_app(
         refresh: int | None,
         tune_values: list[str] | None,
     ) -> tuple[str, int]:
-        del clicks
         if code_id is None or committee_id is None:
             return "Select a code and committee first.", int(refresh or 0)
         try:
-            fit = project.train_classifier_committee(
-                code_id=int(code_id), committee_id=int(committee_id),
-                tune="tune" in set(tune_values or []),
-            )
-        except (KeyError, ValueError) as error:
+            with consumer_operation(app, clicks) as operation:
+                fit = project.train_classifier_committee(
+                    code_id=int(code_id), committee_id=int(committee_id),
+                    tune="tune" in set(tune_values or []),
+                    **progress_kwargs(operation),
+                )
+        except (KeyError, ValueError, WorkingBusy) as error:
             return str(error), int(refresh or 0)
         return (
             f"Trained learned committee aggregation #{int(fit['committee_fit_id'])}.",

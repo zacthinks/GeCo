@@ -2371,12 +2371,14 @@ class GeometricCoder:
     def train_scale(
         self, scale_id: int, *, estimator_factory: Any = None,
         tune: bool = False, retune_current: bool = False, folds: int = 5,
+        progress: Any = None,
     ) -> dict[str, Any]:
         """Fit a Scale, optionally selecting model parameters by grouped CV."""
         from geometric_coder.scale_models import train_scale_model
         return train_scale_model(
             self, scale_id, estimator_factory=estimator_factory,
             tune=tune, retune_current=retune_current, folds=folds,
+            **({"progress": progress} if progress is not None else {}),
         )
 
     def scale_scores(
@@ -3450,6 +3452,7 @@ class GeometricCoder:
         retune_current: bool = False,
         folds: int = 5,
         metric: str = "log_loss",
+        progress: Any = None,
     ) -> dict[str, Any]:
         """Train one code-owned classifier from the current labeled evidence.
 
@@ -3469,6 +3472,8 @@ class GeometricCoder:
                 f"not code {code_id}."
             )
 
+        if progress is not None:
+            progress("Reading training evidence")
         # Build the cheap evidence snapshot first.  Do not touch geometry artifacts until
         # we know a new fit is actually required.  This keeps the common active-learning
         # path -- Train on an already-current classifier -- effectively metadata-only.
@@ -3497,6 +3502,8 @@ class GeometricCoder:
 
         # A genuine fit makes every compatible derived observation available for
         # this geometry's frozen predictions, not only the current code's labels.
+        if progress is not None:
+            progress("Preparing derived observation vectors")
         self.materialize_derived_vectors(int(spec["geometry_id"]))
         training_matrix, atomic_matrix = self._classifier_training_rows(
             labeled=labeled, geometry_id=int(spec["geometry_id"])
@@ -3509,6 +3516,8 @@ class GeometricCoder:
             tune or dict(spec["hyperparameters"]).get("feature_scaling") == "tune"
         )
         if should_tune:
+            if progress is not None:
+                progress("Selecting hyperparameters by cross-validation")
             selection = self._select_classifier_hyperparameters(
                 code_id=int(code_id),
                 spec=spec,
@@ -3560,9 +3569,13 @@ class GeometricCoder:
             return result
 
         geometry_id = int(spec["geometry_id"])
+        if progress is not None:
+            progress("Preparing scoring matrix")
         observation_ids, scoring_matrix = self._classifier_scoring_matrix(
             geometry_id, atomic_matrix=atomic_matrix
         )
+        if progress is not None:
+            progress("Fitting classifier and scoring observations")
         fitted = fit_classifier(
             algorithm=str(spec["algorithm"]),
             hyperparameters=selected_parameters,
@@ -3582,6 +3595,8 @@ class GeometricCoder:
                 sort_keys=True,
             ).encode("utf-8")
         ).hexdigest()[:16]
+        if progress is not None:
+            progress("Saving classifier fit and predictions")
         artifact_path = self.artifacts.save_model(
             f"classifier_{classifier_spec_id}_{fingerprint}",
             fitted.estimator,
@@ -3698,19 +3713,28 @@ class GeometricCoder:
         retune_current: bool = False,
         folds: int = 5,
         metric: str = "log_loss",
+        progress: Any = None,
     ) -> dict[int, dict[str, Any]]:
         """Fit a batch of classifiers, optionally tuning family hyperparameters."""
-        return {
-            int(classifier_spec_id): self.train_classifier(
+        results = {}
+        specs = list(dict.fromkeys(classifier_spec_ids))
+        for index, classifier_spec_id in enumerate(specs, 1):
+            prefix = f"Classifier {index} of {len(specs)}"
+
+            def report_stage(stage, prefix=prefix):
+                progress(f"{prefix}: {stage}")
+
+            results[int(classifier_spec_id)] = self.train_classifier(
                 code_id=int(code_id),
                 classifier_spec_id=int(classifier_spec_id),
                 tune=bool(tune),
                 retune_current=bool(retune_current),
                 folds=int(folds),
                 metric=str(metric),
+                **({"progress": report_stage} if progress is not None else {}),
             )
-            for classifier_spec_id in dict.fromkeys(classifier_spec_ids)
-        }
+        return results
+
 
     def train_classifiers_after_evidence_change(
         self,
@@ -3995,6 +4019,7 @@ class GeometricCoder:
     def train_classifier_committee(
         self, *, code_id: int, committee_id: int, tune: bool = False,
         retune_current: bool = True,
+        progress: Any = None,
     ) -> dict[str, Any]:
         """Fit a trainable committee using held-out member probabilities.
 
@@ -4009,6 +4034,8 @@ class GeometricCoder:
         if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS:
             raise ValueError("This committee aggregation does not require training.")
 
+        if progress is not None:
+            progress("Checking committee member fits")
         states, _ = self._committee_member_states(code_id=int(code_id), committee=committee)
         member_fits: list[dict[str, Any]] = []
         for state in states:
@@ -4025,6 +4052,8 @@ class GeometricCoder:
             member_fits.append(fit)
         self._require_probability_members(member_fits)
         # Missing scores alone do not invalidate a fitted scientific procedure.
+        if progress is not None:
+            progress("Extending member predictions")
         for fit in member_fits:
             self._extend_classifier_fit_predictions(fit)
 
@@ -4043,6 +4072,8 @@ class GeometricCoder:
 
         # Each member retains its own geometry and selected fit-time parameters.
         # Do not concatenate feature columns or train on cached in-sample scores.
+        if progress is not None:
+            progress("Preparing committee training evidence")
         annotations = self.database.current_annotations(int(code_id))
         member_data: list[MemberTrainingData] = []
         joint_ids: set[int] | None = None
@@ -4092,6 +4123,8 @@ class GeometricCoder:
                 "Present and two Absent examples; cannot form two stratified folds."
             )
         folds = min(5, minority_count)
+        if progress is not None:
+            progress("Computing out-of-fold member probabilities")
         training_matrix = out_of_fold_probabilities(
             observation_ids=training_ids,
             labels=labels,
@@ -4132,6 +4165,8 @@ class GeometricCoder:
                 ), requested,
             ):
                 anchor = old_snapshot.get("aggregation_fit", {}).get("selected_hyperparameters", requested)
+        if progress is not None:
+            progress("Selecting aggregation hyperparameters")
         selected, diagnostics = select_aggregation_hyperparameters(
             aggregation, anchor, training_matrix, labels, tune=tune,
         )
@@ -4139,6 +4174,8 @@ class GeometricCoder:
             "algorithm": choice.algorithm, "selected_hyperparameters": selected,
             "selection": diagnostics,
         }
+        if progress is not None:
+            progress("Fitting learned aggregation and scoring")
         fitted = fit_classifier(
             algorithm=choice.algorithm,
             hyperparameters=selected,
@@ -4149,6 +4186,8 @@ class GeometricCoder:
         fingerprint = hashlib.sha256(
             json.dumps(snapshot, sort_keys=True).encode("utf-8")
         ).hexdigest()[:16]
+        if progress is not None:
+            progress("Saving committee fit and predictions")
         artifact_path = self.artifacts.save_model(
             f"committee_code_{code_id}_committee_{committee_id}_{fingerprint}_{uuid.uuid4().hex}",
             fitted.estimator,

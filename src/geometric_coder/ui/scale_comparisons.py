@@ -414,6 +414,7 @@ def register_comparison_callbacks(
     html: Any, dcc: Any,
 ) -> None:
     from dash import Input, Output, State, callback_context, no_update
+    from geometric_coder.ui.working_callbacks import consumer_operation, progress_kwargs, working_callback
     from geometric_coder.ui.app import (
         _metadata_table, _render_context_units,
     )
@@ -661,7 +662,7 @@ def register_comparison_callbacks(
         active = spec["representation_id"] if spec is not None else None
         return options, active if any(option["value"] == active for option in options) else None
 
-    @app.callback(
+    @working_callback(app,
         Output("scale-model-train-status", "children"),
         Input("scale-model-train", "n_clicks"),
         State("focus-construct-dropdown", "value"),
@@ -682,13 +683,16 @@ def register_comparison_callbacks(
         if representation_id is None:
             return "Choose an analytic geometry before training."
         try:
-            ensure_scale_configuration(scale_id, int(representation_id))
-            tune = "tune" in (tune_values or [])
-            result = (
-                project.train_scale(
-                    scale_id, tune=True, retune_current=True,
-                ) if tune else project.train_scale(scale_id)
-            )
+            with consumer_operation(app, clicks) as operation:
+                if operation is not None:
+                    operation.report("Configuring Scale model")
+                ensure_scale_configuration(scale_id, int(representation_id))
+                tune = "tune" in (tune_values or [])
+                result = (
+                    project.train_scale(
+                        scale_id, tune=True, retune_current=True, **progress_kwargs(operation),
+                    ) if tune else project.train_scale(scale_id, **progress_kwargs(operation))
+                )
             if result["status"] == "insufficient_evidence":
                 return str(result["reason"])
             selection = result.get("training_selection", {})
