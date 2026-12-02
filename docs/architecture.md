@@ -36,7 +36,7 @@ The project-level accessors `geometry_matrix(...)` and `view_coordinates(...)` r
 
 ## Explore, Develop, and Apply & Review
 
-**Explore** manages navigation, text and context reading, sessions, filters, search state, and linked memos. A document counts as visited when it becomes focal, not merely because it appeared on a map. Submitted semantic-search queries are saved project-wide, with similarity results cached per query and eligible geometry. Switching views reuses valid cached results; switching geometries computes scores only when needed. Saved queries can be loaded or deleted, and the Python API retains explicit multi-geometry searches.
+**Explore** manages navigation, text and context reading, sessions, filters, search state, and linked memos. A document counts as visited when it becomes focal, not merely because it appeared on a map. Submitted semantic-search queries are saved project-wide, with similarity results cached per query and eligible geometry. Switching views reuses valid cached results; switching geometries computes scores only when needed. Saved cosine queries can be loaded or deleted, and the Python API retains explicit multi-geometry searches. Query–document reranking is a second method in the same catalog, independent of geometry. See [semantic search](semantic-search.md) for its scientific and storage contract.
 
 **Develop** connects researcher-defined codes to their own classifiers and committees. Training maintains current fitted model state and prediction caches while preserving the separation between human judgments and machine suggestions.
 

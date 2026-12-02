@@ -288,6 +288,10 @@ def test_sentence_transformer_presets_are_curated_and_use_existing_model_validat
     assert [option["label"].rsplit(" · ", 1)[-1] for option in SENTENCE_TRANSFORMER_PRESETS] == [
         "384d", "384d", "768d", "768d", "768d", "768d", "384d", "384d", "768d",
     ]
+    assert [int(option["label"].split(" params · ")[1].split(" tokens")[0])
+            for option in SENTENCE_TRANSFORMER_PRESETS] == [
+        128, 256, 384, 512, 512, 512, 512, 128, 128,
+    ]
     assert DEFAULT_SENTENCE_TRANSFORMER_MODEL == "sentence-transformers/all-MiniLM-L12-v2"
     assert DEFAULT_SENTENCE_TRANSFORMER_MODEL in models
     assert sum("General" in option["label"] for option in SENTENCE_TRANSFORMER_PRESETS) == 4

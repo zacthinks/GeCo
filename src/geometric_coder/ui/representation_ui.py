@@ -35,7 +35,7 @@ SENTENCE_TRANSFORMER_PRESETS = [
      "value": "sentence-transformers/all-distilroberta-v1"},
     {"label": "Search / Q&A · Multi-QA MPNet · ~109M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/multi-qa-mpnet-base-cos-v1"},
-    {"label": "Search / Q&A · Multi-QA DistilBERT · ~66M params · 512 tokens · English · 768d",
+    {"label": "Search / Q&A · Multi-QA DistilBERT · 66.4M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/multi-qa-distilbert-cos-v1"},
     {"label": "Search / Q&A · Multi-QA MiniLM L6 · 22.7M params · 512 tokens · English · 384d",
      "value": "sentence-transformers/multi-qa-MiniLM-L6-cos-v1"},
