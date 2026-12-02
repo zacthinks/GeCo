@@ -2,6 +2,7 @@
 (() => {
   "use strict";
   let active = null;
+  let checkingAdmission = false;
   let visibleOverlay = null;
   let oldFocus = null;
   let inerted = [];
@@ -211,15 +212,7 @@
     }
   }
 
-  async function poll() {
-    const task = active;
-    if (!task || !task.registered || task.polling || task.aborting) return;
-    if (task.snapshot && terminal.has(task.snapshot.state)) {
-      render();
-      releaseTerminal(task);
-      return;
-    }
-    task.polling = true;
+  async function refreshStatus(task) {
     const generation = task.generation;
     try {
       const response = await fetch(path(task.id), {
@@ -238,9 +231,26 @@
     } catch (_) {
       // Transient network failure: preserve identity and retry.
     } finally {
-      task.polling = false;
+      if (active === task) {
+        render();
+        releaseTerminal(task);
+      }
+    }
+  }
+
+  async function poll() {
+    const task = active;
+    if (!task || !task.registered || task.polling || task.aborting) return;
+    if (task.snapshot && terminal.has(task.snapshot.state)) {
       render();
       releaseTerminal(task);
+      return;
+    }
+    task.polling = true;
+    try {
+      await refreshStatus(task);
+    } finally {
+      task.polling = false;
     }
   }
 
@@ -255,7 +265,22 @@
     },
     async start() {
       // Guard before awaiting registration, including the 450ms loader delay.
-      if (window.gecoWorking.busy) return null;
+      if (checkingAdmission) return null;
+      if (window.gecoWorking.busy) {
+        const prior = active;
+        if (!prior.registered || prior.aborting || visibleLoader()) return null;
+        // A fast Dash callback can finish and expose its controls before the
+        // next status poll observes the terminal state. Check the correlated
+        // server identity once at admission, even if an older poll is in flight.
+        // Never discard a pending/running ticket or queue a second operation.
+        checkingAdmission = true;
+        try {
+          await refreshStatus(prior);
+        } finally {
+          checkingAdmission = false;
+        }
+        if (window.gecoWorking.busy || visibleLoader()) return null;
+      }
       const bytes = crypto.getRandomValues(new Uint8Array(16));
       const id = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
       const task = {id, snapshot: null, registered: false, polling: false,
