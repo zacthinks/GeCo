@@ -109,3 +109,36 @@ def test_evicted_semantic_token_rehydrates_only_same_score_snapshot(tmp_path):
     ) == qid
     # The same query ID with a replaced vector must not reinterpret an old token.
     assert slider(token, geometry_id, "needle", None)[5] == {"display": "none"}
+
+
+def test_rerank_candidate_is_geometry_independent_and_generation_checked(tmp_path, monkeypatch):
+    project = GeometricCoder.create(
+        project_dir=tmp_path / "rerank-transport.geco",
+        data=pd.DataFrame({"id": [30, 8, 21], "text": ["one", "two", "three"]}),
+        keys=["id"], text="text",
+        geometries={"lexical": CountGeometry(lemmatize=False, weighting="tfidf")},
+    )
+    geometry_id = int(project.database.get_geometry_by_name("lexical")["geometry_id"])
+    cache = project.saved_semantic_searches
+    rid = cache.store_rerank(cache.capture_rerank("needle", "org/model"),
+                             [0, 2], [-2.0, 0.0], provenance={})
+    active = {"method": "rerank", "query": "needle", "model_id": "org/model", "result_id": rid}
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Rerank Load must not calculate cosine or model scores.")
+    monkeypatch.setattr(project, "semantic_search", forbidden)
+    from geometric_coder import reranking
+    monkeypatch.setattr(reranking, "evaluate_rerank", forbidden)
+    callbacks = _callbacks(create_app(project))
+    display = callbacks["display_active_semantic"]
+    slider = callbacks["update_semantic_range"]
+    candidate = display(active, geometry_id)
+    assert candidate["bounds"] == [-2.0, 0.0]
+    assert "scores" not in candidate and "positions" not in candidate
+    assert display(active, None)["token"] == candidate["token"]
+    assert slider(candidate, geometry_id, active, None)[0:2] == (-2.0, 0.0)
+    assert slider(candidate, geometry_id, "needle", None)[5] == {"display": "none"}
+    replacement = cache.store_rerank(cache.capture_rerank("needle", "org/model"),
+                                     [1], [5.0], provenance={})
+    assert replacement != rid
+    assert slider(candidate, geometry_id, active, None)[5] == {"display": "none"}
+    assert not display(active, geometry_id).get("token")

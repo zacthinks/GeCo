@@ -1,0 +1,34 @@
+name: Reranker model smoke
+
+on:
+  workflow_dispatch:
+
+jobs:
+  model-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+      - run: uv sync
+      - name: Actual CPU inference for all curated models
+
+        env:
+          HF_HUB_DISABLE_TELEMETRY: "1"
+        run: uv run pytest -q -s benchmarks/test_reranker_models.py
+
+      - name: Checkout TeAL for minimum dependency compatibility
+        uses: actions/checkout@v7
+        with:
+          repository: zacthinks/text-analysis-lab
+          ref: main
+          path: _teal
+      - name: Verify minimum Sentence Transformers and Transformers 4 with TeAL
+        run: |
+          uv venv --python .venv/bin/python .venv-min
+          uv pip install --python .venv-min/bin/python -e . -e ./_teal pytest "sentence-transformers==5.6.0" "transformers>=4.51,<5"
+          uv pip check --python .venv-min/bin/python
+          .venv-min/bin/python -m pytest -q -s benchmarks/test_reranker_models.py -k qwen_long
+          .venv-min/bin/python -m pytest -q -rs tests/test_teal_linked_representations.py

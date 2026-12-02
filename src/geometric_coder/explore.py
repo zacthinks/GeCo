@@ -94,12 +94,13 @@ def combine_filters(
         if scores.shape != (len(texts),):
             raise ValueError("semantic_scores must contain one value per text")
         if semantic_range is None:
-            lower, upper = float(np.nanmin(scores)), float(np.nanmax(scores))
+            finite = scores[np.isfinite(scores)]
+            lower, upper = (float(finite.min()), float(finite.max())) if finite.size else (0.0, 1.0)
         else:
             lower, upper = semantic_range
         if lower > upper:
             lower, upper = upper, lower
-        semantic_in_range = np.isfinite(scores) & (scores >= lower) & (scores <= upper)
+        semantic_in_range = np.isnan(scores) | (np.isfinite(scores) & (scores >= lower) & (scores <= upper))
     return FilterResult(
         eligible=literal_matches & semantic_in_range,
         literal_matches=literal_matches,
