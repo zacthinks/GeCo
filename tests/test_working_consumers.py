@@ -1,0 +1,250 @@
+"""Scientific-state regressions for real working-overlay consumers.
+
+Small local geometries and deterministic injected boundaries, no model downloads.
+"""
+from __future__ import annotations
+
+import inspect
+import sqlite3
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from geometric_coder import CountGeometry, GeometricCoder
+from geometric_coder.ui.working import OperationCancelled, WorkingController
+
+
+def project_fixture(tmp_path):
+    project = GeometricCoder.create(
+        project_dir=tmp_path / "consumers.geco",
+        data=pd.DataFrame({"id": list(range(8)), "text": [
+            "clear useful helpful", "clear excellent", "helpful great", "useful clear",
+            "bad confusing weak", "bad terrible", "weak poor", "confusing unclear",
+        ]}),
+        keys=["id"], text="text", metadata=[],
+        geometries={"lexical": CountGeometry(lemmatize=False, weighting="tfidf")},
+    )
+    gid = int(project.database.get_geometry_by_name("lexical")["geometry_id"])
+    return project, gid
+
+
+def trained_fixture(project):
+    code = project.create_code("Quality")
+    project.ensure_default_classifier_specs(code_id=code)
+    spec = int(project.classifier_specs(code_id=code)[0]["classifier_spec_id"])
+    observations = project.database.list_observations()
+    for index in (0, 1, 4, 5):
+        project.annotate(int(observations[index]["observation_id"]), code,
+                         "positive" if index < 4 else "negative")
+    fit = project.train_classifier(code_id=code, classifier_spec_id=spec)
+    return code, spec, fit
+
+
+def key(number):
+    return f"{number:032x}"
+
+
+def files(project):
+    return {p.name: p.read_bytes() for p in project.artifacts.view_dir.iterdir() if p.is_file()}
+
+
+def test_view_cancel_commit_and_failed_registration_preserve_artifacts(tmp_path, monkeypatch):
+    from geometric_coder import project as project_module
+
+    project, gid = project_fixture(tmp_path)
+    prior = project.create_view(geometry_id=gid, name="retained", method="pca")
+    before = files(project)
+    coords = project.view_coordinates(prior).copy()
+    rows = project.views(gid)
+    controller = WorkingController()
+    original_fit = project_module.fit_view
+
+    def abort_after_fit(*args, **kwargs):
+        result = original_fit(*args, **kwargs)
+        assert controller.status(key(1))["stage"] == "Fitting view"
+        assert controller.abort(key(1))["state"] == "stopping"
+        return result
+
+    monkeypatch.setattr(project_module, "fit_view", abort_after_fit)
+    with pytest.raises(OperationCancelled):
+        with controller.operation(key(1), progress=True, cancellable=True) as op:
+            project.create_view(geometry_id=gid, name="canceled", method="pca", operation=op)
+    assert controller.status(key(1))["state"] == "canceled"
+    assert project.views(gid) == rows
+    assert files(project) == before
+
+    monkeypatch.setattr(project_module, "fit_view", original_fit)
+    with pytest.raises(sqlite3.IntegrityError):
+        with controller.operation(key(2), progress=True, cancellable=True) as op:
+            project.create_view(geometry_id=gid, name="retained", method="pca", operation=op)
+    assert controller.status(key(2))["state"] == "failed"
+    assert project.views(gid) == rows
+    assert files(project) == before
+    np.testing.assert_array_equal(project.view_coordinates(prior), coords)
+
+    original_register = project.database.register_view
+    def abort_during_registration(**kwargs):
+        assert controller.abort(key(3))["state"] == "committing"
+        return original_register(**kwargs)
+
+    monkeypatch.setattr(project.database, "register_view", abort_during_registration)
+    with controller.operation(key(3), progress=True, cancellable=True) as op:
+        created = project.create_view(geometry_id=gid, name="success", method="pca", operation=op)
+    assert controller.status(key(3))["state"] == "succeeded"
+    assert created != prior
+    np.testing.assert_allclose(project.view_coordinates(created), coords)
+    assert all(files(project)[name] == value for name, value in before.items())
+
+
+def test_apply_cancel_evidence_revalidation_and_commit_wins(tmp_path, monkeypatch):
+    from geometric_coder import project as project_module
+
+    project, _ = project_fixture(tmp_path)
+    code, spec, fit = trained_fixture(project)
+    args = dict(code_id=code, source_kind="classifier", source_id=spec)
+    prior = project.create_apply_run(**args)
+    proposals = project.apply_proposals(prior)
+    runs = project.apply_runs(code_id=code)
+    evidence = project.current_annotations(code)
+    controller = WorkingController()
+    original_build = project_module.build_apply_proposals
+
+    def abort_after_proposals(*args, **kwargs):
+        result = original_build(*args, **kwargs)
+        assert controller.status(key(1))["stage"] == "Building reviewable proposals"
+        assert controller.abort(key(1))["state"] == "stopping"
+        return result
+
+    monkeypatch.setattr(project_module, "build_apply_proposals", abort_after_proposals)
+    with pytest.raises(OperationCancelled):
+        with controller.operation(key(1), progress=True, cancellable=True) as op:
+            project.create_apply_run(**args, operation=op)
+    assert project.apply_runs(code_id=code) == runs
+    assert project.apply_proposals(prior) == proposals
+    assert project.current_annotations(code) == evidence
+
+    def change_evidence(*args, **kwargs):
+        result = original_build(*args, **kwargs)
+        project.annotate(project.observation_id_for_unit(int(proposals[0]["unit_id"])),
+                         code, "positive")
+        return result
+
+    monkeypatch.setattr(project_module, "build_apply_proposals", change_evidence)
+    with pytest.raises(ValueError, match="Human evidence changed"):
+        with controller.operation(key(2), progress=True, cancellable=True) as op:
+            project.create_apply_run(**args, operation=op)
+    assert project.apply_runs(code_id=code) == runs
+    assert project.apply_proposals(prior) == proposals
+    assert len(project.current_annotations(code)) == len(evidence) + 1
+
+    monkeypatch.setattr(project_module, "build_apply_proposals", original_build)
+    original_register = project.database.register_apply_run
+
+    def abort_during_registration(**kwargs):
+        assert controller.abort(key(3))["state"] == "committing"
+        assert kwargs["classifier_fit_ids"] == [int(fit["classifier_fit_id"])]
+        return original_register(**kwargs)
+
+    monkeypatch.setattr(project.database, "register_apply_run", abort_during_registration)
+    with controller.operation(key(3), progress=True, cancellable=True) as op:
+        result = project.create_apply_run(**args, operation=op)
+    assert controller.status(key(3))["state"] == "succeeded"
+    assert result != prior
+    assert project.apply_proposals(prior) == proposals
+    assert len(project.apply_proposals(result)) == len(proposals) - 1
+
+
+def callback(app, name):
+    return next(inspect.unwrap(row["callback"]) for row in app.callback_map.values()
+                if "callback" in row and inspect.unwrap(row["callback"]).__name__ == name)
+
+
+def test_cosine_abort_generation_race_and_retry(tmp_path, monkeypatch):
+    from geometric_coder.ui.app import create_app
+
+    project, gid = project_fixture(tmp_path)
+    cache = project.saved_semantic_searches
+    qid = cache.register("clear")
+    model = "fixture-model"
+    cache.store_rerank(cache.capture_rerank("clear", model), [0], [0.7], provenance={})
+    prior_rerank = cache.find_rerank("clear", model)
+    identity = cache.cosine_identity("clear")
+    app = create_app(project, device="cpu")
+    compute = callback(app, "display_active_semantic")
+    controller = app._geco_working
+    original_transform = project.transform_query
+
+    def cancel_transform(*args, **kwargs):
+        vector = original_transform(*args, **kwargs)
+        assert controller.status(key(1))["stage"] == "Transforming query"
+        assert controller.abort(key(1))["state"] == "stopping"
+        return vector
+
+    monkeypatch.setattr(project, "transform_query", cancel_transform)
+    controller.register(key(1))
+    result = compute("clear", gid, {"id": key(1)})
+    assert result["status"] == "Cosine search canceled."
+    assert not result.get("token")
+    assert cache.find("clear", gid) is None
+    assert cache.cosine_identity("clear") == identity
+    assert cache.find_rerank("clear", model) == prior_rerank
+
+    def replace_registration(*args, **kwargs):
+        vector = original_transform(*args, **kwargs)
+        cache.delete_cosine(qid)
+        assert cache.register("clear") == qid  # reranking retains shared row
+        return vector
+
+    monkeypatch.setattr(project, "transform_query", replace_registration)
+    controller.register(key(2))
+    result = compute("clear", gid, {"id": key(2)})
+    assert "deleted" in result["status"]
+    assert not result.get("token")
+    assert cache.find("clear", gid) is None
+    assert cache.cosine_identity("clear") != identity
+    assert cache.find_rerank("clear", model) == prior_rerank
+
+    monkeypatch.setattr(project, "transform_query", original_transform)
+    controller.register(key(3))
+    result = compute("clear", gid, {"id": key(3)})
+    assert result["cosine_generation"] == cache.cosine_identity("clear")[1]
+    assert result["token"]
+    expected = project.semantic_search("clear", geometry_names=["lexical"])["lexical"]
+    np.testing.assert_allclose(cache.find("clear", gid)["scores"], expected)
+    assert controller.status(key(3))["state"] == "succeeded"
+
+
+def test_teaching_assessment_and_training_are_progress_only(tmp_path):
+    project, _ = project_fixture(tmp_path)
+    code, spec, fit = trained_fixture(project)
+    controller = WorkingController()
+    stages = []
+    with controller.operation(key(1), progress=True) as op:
+        def report(stage):
+            stages.append(stage)
+            op.report(stage)
+            assert controller.abort(key(1))["state"] == "running"
+        observation = project.create_teaching_example(
+            code_id=code, text="clear helpful example", label="positive",
+            assess_before_training=True, progress=report,
+        )
+    assert "Saving human teaching example" in stages
+    assert "Transforming missing derived observations" in stages
+    assert "Assessing example using retained fits" in stages
+    assert any(row["observation_id"] == observation and row["value"] == "positive"
+               for row in project.current_annotations(code))
+    assert controller.status(key(1))["state"] == "succeeded"
+    evidence = project.current_annotations(code)
+    stages.clear()
+    with controller.operation(key(2), progress=True) as op:
+        def report_training(stage):
+            stages.append(stage)
+            op.report(stage)
+            assert controller.abort(key(2))["state"] == "running"
+        result = project.train_classifiers(code_id=code, classifier_spec_ids=[spec],
+                                           progress=report_training)
+    assert any("Fitting classifier" in stage for stage in stages)
+    assert result[spec]["classifier_fit_id"] != fit["classifier_fit_id"]
+    assert project.current_annotations(code) == evidence

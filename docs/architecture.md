@@ -183,3 +183,29 @@ most five minutes and 32 entries, with no scientific results stored in the contr
 Closing the launch rejects further admissions and signals Abort to eligible work; an
 opaque native call can still finish on its original request thread after HTTP shutdown.
 This is not a distributed scheduler or a guarantee of arbitrary concurrent-writer safety.
+
+
+### Existing-operation capabilities
+
+The following long-running actions use the same overlay as reranking, with actual
+stage labels (not estimated percentages) when an algorithm or provider is opaque.
+
+| Action | Working progress | Abort and publication semantics |
+| --- | --- | --- |
+| Linked text, derived, metadata geometries, linked views and Topic Models | Provider loading, transformation, registration | Progress only; TeAL may publish reusable artifacts or aliases before final registration. |
+| Local 2D view | Geometry loading, projection fitting, saving | Abort before unique local artifact publication. Failed registration removes only the new files. |
+| Uncached cosine search | Geometry loading, query transformation, scoring, saving | Abort before score-cache publication. The saved query registration itself is retained; query ID and cosine generation guard publication. Cached scores do not require recomputation. |
+| Explicit classifier, Train All, learned committee and Scale training | Evidence, tuning, model fitting, scoring, publication; Scale acquisition refresh | Progress only. Configuration, derived vectors, member scores or individual fits can become durable before the workflow ends. |
+| Scale bootstrap and teaching examples | Confirmed human comparisons / saved example, derived vectors, optional assessment | Progress only. Human evidence must remain authoritative. |
+| Explicit prediction geometry refresh | Retained predictions, projection, result preparation | Abort before replacing the displayed result; score-type changes retain their ordinary callback behavior. |
+| Apply draft generation | Read evidence and frozen scores, build proposals, save draft | Abort before atomic draft publication. Revalidate evidence in the write transaction; prior drafts and human judgments are untouched. |
+
+An accepted Abort may wait for an opaque fit, provider transform or vectorized
+scoring call to return. It does not roll back earlier independent scientific
+actions. Ordinary navigation, individual judgments, saved-evidence auto-training
+(which retains the existing loading indicator), incidental cache preparation,
+saved-analysis reads, standalone Focus and startup keep their existing execution
+semantics. The explicit-click adapter captures request State at the initiating
+click and discards unused admission tickets on early validation returns. It is not
+a task scheduler. Routine tests use small local fixtures rather than downloading
+pretrained models.

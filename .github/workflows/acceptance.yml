@@ -40,4 +40,4 @@ jobs:
 
       - name: Working-overlay browser acceptance
         timeout-minutes: 4
-        run: uv run --with playwright pytest -q -rs -s tests/test_working_browser.py tests/test_reranking_browser.py
+        run: uv run --with playwright pytest -q -rs -s tests/test_working_browser.py tests/test_reranking_browser.py tests/test_working_consumers_browser.py
