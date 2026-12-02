@@ -5,7 +5,7 @@
   let visibleOverlay = null;
   let oldFocus = null;
   let inerted = [];
-  const terminal = new Set(["succeeded", "failed", "canceled", "rejected"]);
+  const terminal = new Set(["succeeded", "failed", "canceled", "rejected", "unknown"]);
   const path = id => "/_geco/working/" + id;
   const text = (node, value) => {
     if (node.textContent !== value) node.textContent = value;
@@ -115,7 +115,7 @@
     else if (state.state === "stopping") label = "Stopping at the next safe checkpoint…";
     else if (state.state === "committing") label = "Finishing — publication in progress";
     else if (terminal.has(state.state)) label = {
-      succeeded: "Finishing…", failed: "Operation failed", canceled: "Canceled", rejected: "Request not admitted"
+      succeeded: "Finishing…", failed: "Operation failed", canceled: "Canceled", rejected: "Request not admitted", unknown: "Operation status unavailable"
     }[state.state];
     else if (active.aborting) label = "Cancellation requested — awaiting confirmation…";
     else if (active.unconfirmed) label = "Cancellation not confirmed. Operation may still be running. Retry Abort.";
@@ -166,6 +166,19 @@
         render();
       }
     }
+  }
+
+  async function reconcileUnknown(task, response, generation) {
+    // Only the controller's definitive JSON response can retire a forgotten
+    // registered identity. Network errors, proxy 404s and stale responses cannot.
+    if (response.status !== 404) return;
+    const body = await response.json();
+    if (active !== task || generation !== task.generation ||
+        body?.state !== "unknown") return;
+    task.snapshot = {...task.snapshot, state: "unknown"};
+    task.unconfirmed = false;
+    render();
+    releaseTerminal(task);
   }
 
   async function requestAbort() {
@@ -219,10 +232,8 @@
         if (active === task && !task.aborting && generation === task.generation) {
           acceptSnapshot(task, snapshot);
         }
-      } else if (response.status === 404 && task.snapshot?.state === "pending") {
-        // A registered but unused ticket has been retired/evicted. It cannot
-        // be admitted later. Do not release an admitted ID on a transient 404.
-        active = null;
+      } else if (response.status === 404) {
+        await reconcileUnknown(task, response, generation);
       }
     } catch (_) {
       // Transient network failure: preserve identity and retry.
@@ -237,6 +248,10 @@
     get busy() {
       if (active) releaseTerminal(active);
       return Boolean(active);
+    },
+    owns(id) {
+      if (active) releaseTerminal(active);
+      return Boolean(id && active && active.id === id);
     },
     async start() {
       // Guard before awaiting registration, including the 450ms loader delay.
@@ -279,7 +294,7 @@
         if (response.ok) {
           const snapshot = await response.json();
           if (generation === task.generation) acceptSnapshot(task, snapshot);
-        } else if (response.status === 404 && task.snapshot?.state === "pending") active = null;
+        } else if (response.status === 404) await reconcileUnknown(task, response, generation);
       } catch (_) {
         // Polling / ticket expiry still recovers from an absent response.
       } finally {

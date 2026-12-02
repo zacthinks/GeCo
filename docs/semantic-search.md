@@ -56,3 +56,14 @@ uv run pytest -q -s benchmarks/test_reranker_models.py -k qwen_long
 ```
 
 These are compatibility smoke tests, not model-quality benchmarks or proof of full-context inference performance. No model weights are downloaded by ordinary pytest discovery.
+
+
+For an uncached cosine query, the working overlay reports geometry loading, query
+transformation, similarity scoring and cache publication. Abort is cooperative:
+an in-flight provider transformation or matrix operation must return before it
+can stop. Accepted pre-publication cancellation leaves existing saved scores and
+reranking results untouched; the saved query itself remains registered for retry.
+The query ID and cosine registration generation are checked at publication, so a
+scoped delete followed by re-registration cannot revive obsolete scores. Once
+cache publication begins, Abort is disabled. Loading a valid cached result does
+not recompute its scores.

@@ -16,6 +16,9 @@ from geometric_coder.ui.representation_manager import (
     unregister_representation,
 )
 from geometric_coder.ui.topic_creation import teal_linked_project
+from geometric_coder.ui.working_callbacks import (
+    consumer_operation, progress_kwargs, working_callback,
+)
 from geometric_coder.ui.text_geometry import (
     TOKEN_FLAGS, TOKEN_FIELDS, available_spacy_token_artifacts, create_text_geometry,
     parse_sentence_transformer_model,
@@ -1120,7 +1123,7 @@ def register_representation_callbacks(
     def token_source_settings(selection: str | None) -> dict[str, str]:
         return {} if selection in (None, "new") else {"display": "none"}
 
-    @app.callback(
+    @working_callback(app,
         Output("representation-refresh-store", "data", allow_duplicate=True),
         Output("view-refresh-store", "data", allow_duplicate=True),
         Output("representation-wizard-status", "children"),
@@ -1185,67 +1188,71 @@ def register_representation_callbacks(
             return no_update, no_update, "Choose a source representation."
         params = {item["name"]: value for item, value in zip(ids, values, strict=True)}
         try:
-            if mode == "geometry" and origin == "text":
-                flags = {
-                    item["name"]: value
-                    for item, value in zip(flag_ids, flag_values, strict=True)
-                }
-                created = create_text_geometry(
-                    project, name=name or "", method=recipe or "",
-                    model=(selected_sentence_transformer_model(
-                        transformer_model, custom_transformer_model,
-                    ) if recipe == "sentence_transformer" else spacy_model),
-                    revision=model_revision or None, token_field=token_field or "text",
-                    token_flags=flags,
-                    existing_tokens=(token_source if token_source not in (None, "new")
-                                     else None),
-                    empty_doc=empty_doc or "raise",
-                    ngram_min=int(ngram_min or 1),
-                    ngram_max=int(ngram_max or 1),
-                    min_df=int(min_df or 1), max_features=(
-                        int(max_features) if max_features is not None else None
-                    ),
-                    binary="binary" in (binary or []),
-                    normalize="normalize" in (normalize or []),
-                    truncation=truncation or "error",
-                )
-                result_id = created.geometry_id
-                label = "geometry"
-            elif mode == "geometry" and origin == "representation" and recipe == "metadata":
-                settings = {
-                    item["name"]: {
-                        "transform": method, "width": width, "anchor": anchor,
-                        "n_bins": count, "boundaries": boundaries,
+            with consumer_operation(app, _clicks) as operation:
+                if mode == "geometry" and origin == "text":
+                    flags = {
+                        item["name"]: value
+                        for item, value in zip(flag_ids, flag_values, strict=True)
                     }
-                    for item, method, width, anchor, count, boundaries in zip(
-                        metadata_ids, metadata_methods, metadata_widths,
-                        metadata_anchors, metadata_counts, metadata_boundaries,
-                        strict=True,
+                    created = create_text_geometry(
+                        project, name=name or "", method=recipe or "",
+                        model=(selected_sentence_transformer_model(
+                            transformer_model, custom_transformer_model,
+                        ) if recipe == "sentence_transformer" else spacy_model),
+                        revision=model_revision or None, token_field=token_field or "text",
+                        token_flags=flags,
+                        existing_tokens=(token_source if token_source not in (None, "new")
+                                         else None),
+                        empty_doc=empty_doc or "raise",
+                        ngram_min=int(ngram_min or 1),
+                        ngram_max=int(ngram_max or 1),
+                        min_df=int(min_df or 1), max_features=(
+                            int(max_features) if max_features is not None else None
+                        ),
+                        binary="binary" in (binary or []),
+                        normalize="normalize" in (normalize or []),
+                        truncation=truncation or "error",
+                        **progress_kwargs(operation),
                     )
-                }
-                selected = selected_metadata or []
-                if len(selected) != len(set(selected)) or any(field not in settings for field in selected):
-                    raise ValueError("Choose valid metadata fields.")
-                created = create_metadata_geometry(
-                    project, name=name or "", source_representation_id=int(source),
-                    metadata_specs={field: settings[field] for field in selected},
-                )
-                result_id = created.geometry_id
-                label = "geometry"
-            elif mode == "view":
-                result_id = create_view(
-                    project, name=name or "", source_representation_id=int(source),
-                    method=recipe or "umap", dimensions=int(view_dimensions or 2),
-                    parameters=params,
-                )
-                label = "2D view"
-            else:
-                created = create_geometry(
-                    project, name=name or "", source_representation_id=int(source),
-                    recipe=recipe or "umap", parameters=params,
-                )
-                result_id = created.geometry_id
-                label = "geometry"
+                    result_id = created.geometry_id
+                    label = "geometry"
+                elif mode == "geometry" and origin == "representation" and recipe == "metadata":
+                    settings = {
+                        item["name"]: {
+                            "transform": method, "width": width, "anchor": anchor,
+                            "n_bins": count, "boundaries": boundaries,
+                        }
+                        for item, method, width, anchor, count, boundaries in zip(
+                            metadata_ids, metadata_methods, metadata_widths,
+                            metadata_anchors, metadata_counts, metadata_boundaries,
+                            strict=True,
+                        )
+                    }
+                    selected = selected_metadata or []
+                    if len(selected) != len(set(selected)) or any(field not in settings for field in selected):
+                        raise ValueError("Choose valid metadata fields.")
+                    created = create_metadata_geometry(
+                        project, name=name or "", source_representation_id=int(source),
+                        metadata_specs={field: settings[field] for field in selected},
+                        **progress_kwargs(operation),
+                    )
+                    result_id = created.geometry_id
+                    label = "geometry"
+                elif mode == "view":
+                    result_id = create_view(
+                        project, name=name or "", source_representation_id=int(source),
+                        method=recipe or "umap", dimensions=int(view_dimensions or 2),
+                        parameters=params, **progress_kwargs(operation),
+                    )
+                    label = "2D view"
+                else:
+                    created = create_geometry(
+                        project, name=name or "", source_representation_id=int(source),
+                        recipe=recipe or "umap", parameters=params,
+                        **progress_kwargs(operation),
+                    )
+                    result_id = created.geometry_id
+                    label = "geometry"
         except Exception as exc:
             return no_update, no_update, f"Creation failed: {exc}"
         refresh_geometry_cache()

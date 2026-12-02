@@ -9,6 +9,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from threading import RLock
 from datetime import UTC, datetime
@@ -1633,6 +1634,7 @@ class GeometricCoder:
         name: str,
         method: str,
         parameters: Mapping[str, Any] | None = None,
+        operation: Any = None,
     ) -> int:
         """Compute, persist, and register a new two-dimensional view."""
         if self.is_external_backed:
@@ -1644,25 +1646,43 @@ class GeometricCoder:
         clean_name = name.strip()
         if not clean_name:
             raise ValueError("View name may not be empty.")
-        self.database.get_geometry(int(geometry_id))
+        if operation is not None:
+            operation.report("Loading geometry")
+        source = self.database.get_geometry(int(geometry_id))
         matrix = self.geometry_matrix(int(geometry_id))
         parameter_dict = dict(parameters or {})
         parameter_dict.pop("n_components", None)
+        if operation is not None:
+            operation.report("Fitting view")
         fitted_view = fit_view(
             matrix,
             ViewSpec(method=method, parameters=parameter_dict),
         )
-        artifact_path = self.artifacts.save_view(clean_name, fitted_view.coordinates)
-        state_path = self.artifacts.save_view_state(clean_name, fitted_view.state)
-        return self.database.register_view(
-            geometry_id=int(geometry_id),
-            name=clean_name,
-            method=method,
-            parameters=parameter_dict,
-            artifact_path=artifact_path,
-            state_path=state_path,
-            supports_transform=fitted_view.supports_transform,
-        )
+        # No artifacts exist before this checkpoint. Once publication starts,
+        # keep Abort disabled until the registration transaction has exited.
+        if operation is not None:
+            operation.report("Saving view")
+        with operation.commit() if operation is not None else nullcontext():
+            # Unique paths also protect existing views when a duplicate or
+            # failed registration would otherwise overwrite a same-name file.
+            artifact_name = f"view_{uuid.uuid4().hex}"
+            try:
+                artifact_path = self.artifacts.save_view(artifact_name, fitted_view.coordinates)
+                state_path = self.artifacts.save_view_state(artifact_name, fitted_view.state)
+                return self.database.register_view(
+                    geometry_id=int(geometry_id),
+                    name=clean_name,
+                    method=method,
+                    parameters=parameter_dict,
+                    artifact_path=artifact_path,
+                    state_path=state_path,
+                    supports_transform=fitted_view.supports_transform,
+                    expected_geometry=(source["created_at"], source["matrix_path"], source["state_path"]),
+                )
+            except BaseException:
+                for suffix in (".npy", ".joblib"):
+                    (self.artifacts.view_dir / (artifact_name + suffix)).unlink(missing_ok=True)
+                raise
 
     def runtime_geometries(self) -> dict[str, Geometry]:
         """Restore fitted geometry pipelines for query transformation."""
@@ -1846,6 +1866,7 @@ class GeometricCoder:
         query: str,
         *,
         geometry_names: Sequence[str] | None = None,
+        progress: Any = None,
     ) -> dict[str, list[float]]:
         """Compute cosine similarity in every selected queryable geometry."""
         clean_query = query.strip()
@@ -1860,12 +1881,18 @@ class GeometricCoder:
                 continue
             if not record["supports_query"]:
                 continue
+            if progress is not None:
+                progress("Loading geometry")
             matrix = self.geometry_matrix(int(record["geometry_id"]))
+            if progress is not None:
+                progress("Transforming query")
             normalized_query = self.transform_query(
                 int(record["geometry_id"]),
                 clean_query,
                 _reference_matrix=matrix,
             )
+            if progress is not None:
+                progress("Computing cosine similarity")
             scores = cosine_similarity(matrix, normalized_query).reshape(-1)
             results[name] = np.asarray(scores, dtype=float).tolist()
         return results
@@ -1988,7 +2015,8 @@ class GeometricCoder:
         return bool(self.transformable_geometry_ids())
 
     def materialize_derived_vectors(
-        self, geometry_id: int, observation_ids: Sequence[int] | None = None
+        self, geometry_id: int, observation_ids: Sequence[int] | None = None,
+        *, progress: Any = None,
     ) -> list[int]:
         """Create missing derived vectors for a single compatible geometry.
 
@@ -2018,6 +2046,8 @@ class GeometricCoder:
             ]
             if not missing:
                 return []
+            if progress is not None:
+                progress("Transforming missing derived observations")
             texts = [str(row["text"]) for row in missing]
             if str(geometry.get("storage_kind", "local")) == "external":
                 provider = self._require_external_provider()
@@ -2039,6 +2069,8 @@ class GeometricCoder:
                     f"Derived transform for {geometry['name']!r} returned shape "
                     f"{matrix.shape}; expected ({len(missing)}, {dimensions})."
                 )
+            if progress is not None:
+                progress("Saving derived observation vectors")
             artifacts: dict[int, tuple[str, bool]] = {}
             try:
                 for position, row in enumerate(missing):
@@ -2096,6 +2128,7 @@ class GeometricCoder:
         label: str,
         note: str = "",
         assess_before_training: bool = False,
+        progress: Any = None,
     ) -> int:
         """Create one active teaching example, optionally probing current fits first."""
         clean_text = text.strip()
@@ -2103,11 +2136,15 @@ class GeometricCoder:
             raise ValueError("Teaching-example text may not be empty.")
         if label not in {"positive", "negative"}:
             raise ValueError("Teaching-example label must be positive or negative.")
+        if progress is not None:
+            progress("Saving human teaching example")
         observation_id = self.database.create_teaching_example(
             code_id=code_id, text=clean_text, label=label, note=note,
             geometry_vectors={},
         )
         latest_by_spec: dict[int, dict[str, Any]] = {}
+        if progress is not None:
+            progress("Preparing optional assessment")
         if assess_before_training:
             supported = self.transformable_geometry_ids()
             for spec in self.database.list_classifier_specs(code_id=int(code_id)):
@@ -2120,7 +2157,9 @@ class GeometricCoder:
             for geometry_id in {
                 int(fit["geometry_id"]) for fit in latest_by_spec.values()
             }:
-                self.materialize_derived_vectors(geometry_id, [observation_id])
+                self.materialize_derived_vectors(geometry_id, [observation_id], **({"progress": progress} if progress is not None else {}))
+        if progress is not None:
+            progress("Assessing example using retained fits")
         for fit in latest_by_spec.values():
             vector = self.observation_vector(
                 observation_id, int(fit["geometry_id"])
@@ -2371,12 +2410,14 @@ class GeometricCoder:
     def train_scale(
         self, scale_id: int, *, estimator_factory: Any = None,
         tune: bool = False, retune_current: bool = False, folds: int = 5,
+        progress: Any = None,
     ) -> dict[str, Any]:
         """Fit a Scale, optionally selecting model parameters by grouped CV."""
         from geometric_coder.scale_models import train_scale_model
         return train_scale_model(
             self, scale_id, estimator_factory=estimator_factory,
             tune=tune, retune_current=retune_current, folds=folds,
+            **({"progress": progress} if progress is not None else {}),
         )
 
     def scale_scores(
@@ -3450,6 +3491,7 @@ class GeometricCoder:
         retune_current: bool = False,
         folds: int = 5,
         metric: str = "log_loss",
+        progress: Any = None,
     ) -> dict[str, Any]:
         """Train one code-owned classifier from the current labeled evidence.
 
@@ -3469,6 +3511,8 @@ class GeometricCoder:
                 f"not code {code_id}."
             )
 
+        if progress is not None:
+            progress("Reading training evidence")
         # Build the cheap evidence snapshot first.  Do not touch geometry artifacts until
         # we know a new fit is actually required.  This keeps the common active-learning
         # path -- Train on an already-current classifier -- effectively metadata-only.
@@ -3487,7 +3531,7 @@ class GeometricCoder:
             training_snapshot=snapshot,
         )
         if existing is not None and not (tune and retune_current):
-            self._extend_classifier_fit_predictions(existing)
+            self._extend_classifier_fit_predictions(existing, **({"progress": progress} if progress is not None else {}))
             result = dict(existing)
             result["classifier_name"] = str(spec["name"])
             result["training_selection"] = {
@@ -3497,7 +3541,9 @@ class GeometricCoder:
 
         # A genuine fit makes every compatible derived observation available for
         # this geometry's frozen predictions, not only the current code's labels.
-        self.materialize_derived_vectors(int(spec["geometry_id"]))
+        if progress is not None:
+            progress("Preparing derived observation vectors")
+        self.materialize_derived_vectors(int(spec["geometry_id"]), **({"progress": progress} if progress is not None else {}))
         training_matrix, atomic_matrix = self._classifier_training_rows(
             labeled=labeled, geometry_id=int(spec["geometry_id"])
         )
@@ -3509,6 +3555,8 @@ class GeometricCoder:
             tune or dict(spec["hyperparameters"]).get("feature_scaling") == "tune"
         )
         if should_tune:
+            if progress is not None:
+                progress("Selecting hyperparameters by cross-validation")
             selection = self._select_classifier_hyperparameters(
                 code_id=int(code_id),
                 spec=spec,
@@ -3551,7 +3599,7 @@ class GeometricCoder:
             training_snapshot=snapshot,
         )
         if existing is not None:
-            self._extend_classifier_fit_predictions(existing)
+            self._extend_classifier_fit_predictions(existing, **({"progress": progress} if progress is not None else {}))
             result = dict(existing)
             result["classifier_name"] = str(spec["name"])
             selection = dict(selection)
@@ -3560,9 +3608,13 @@ class GeometricCoder:
             return result
 
         geometry_id = int(spec["geometry_id"])
+        if progress is not None:
+            progress("Preparing scoring matrix")
         observation_ids, scoring_matrix = self._classifier_scoring_matrix(
             geometry_id, atomic_matrix=atomic_matrix
         )
+        if progress is not None:
+            progress("Fitting classifier and scoring observations")
         fitted = fit_classifier(
             algorithm=str(spec["algorithm"]),
             hyperparameters=selected_parameters,
@@ -3582,6 +3634,8 @@ class GeometricCoder:
                 sort_keys=True,
             ).encode("utf-8")
         ).hexdigest()[:16]
+        if progress is not None:
+            progress("Saving classifier fit and predictions")
         artifact_path = self.artifacts.save_model(
             f"classifier_{classifier_spec_id}_{fingerprint}",
             fitted.estimator,
@@ -3633,7 +3687,7 @@ class GeometricCoder:
         result["training_selection"] = selection
         return result
 
-    def _extend_classifier_fit_predictions(self, fit: Mapping[str, Any]) -> None:
+    def _extend_classifier_fit_predictions(self, fit: Mapping[str, Any], *, progress: Any = None) -> None:
         """Score observations added after the classifier's retained fit was created.
 
         Check IDs before loading the scoring geometry.  A current fit in an unchanged
@@ -3643,6 +3697,8 @@ class GeometricCoder:
         missing_ids = self.database.missing_classifier_prediction_observation_ids(fit_id)
         if not missing_ids:
             return
+        if progress is not None:
+            progress("Preparing missing prediction features")
         scored_ids, scoring_matrix = self._classifier_scoring_matrix(
             int(fit["geometry_id"])
         )
@@ -3658,6 +3714,8 @@ class GeometricCoder:
         missing_matrix = scoring_matrix[
             [position_by_id[observation_id] for observation_id in missing_ids]
         ]
+        if progress is not None:
+            progress("Scoring missing observations")
         outputs = score_classifier(
             estimator=estimator,
             algorithm=str(fit["algorithm"]),
@@ -3687,6 +3745,8 @@ class GeometricCoder:
                     "uncertainty": float(outputs.uncertainty[output_position]),
                 }
             )
+        if progress is not None:
+            progress("Saving additional predictions")
         self.database.append_classifier_predictions(fit_id, predictions)
 
     def train_classifiers(
@@ -3698,19 +3758,28 @@ class GeometricCoder:
         retune_current: bool = False,
         folds: int = 5,
         metric: str = "log_loss",
+        progress: Any = None,
     ) -> dict[int, dict[str, Any]]:
         """Fit a batch of classifiers, optionally tuning family hyperparameters."""
-        return {
-            int(classifier_spec_id): self.train_classifier(
+        results = {}
+        specs = list(dict.fromkeys(classifier_spec_ids))
+        for index, classifier_spec_id in enumerate(specs, 1):
+            prefix = f"Classifier {index} of {len(specs)}"
+
+            def report_stage(stage, prefix=prefix):
+                progress(f"{prefix}: {stage}")
+
+            results[int(classifier_spec_id)] = self.train_classifier(
                 code_id=int(code_id),
                 classifier_spec_id=int(classifier_spec_id),
                 tune=bool(tune),
                 retune_current=bool(retune_current),
                 folds=int(folds),
                 metric=str(metric),
+                **({"progress": report_stage} if progress is not None else {}),
             )
-            for classifier_spec_id in dict.fromkeys(classifier_spec_ids)
-        }
+        return results
+
 
     def train_classifiers_after_evidence_change(
         self,
@@ -3995,6 +4064,7 @@ class GeometricCoder:
     def train_classifier_committee(
         self, *, code_id: int, committee_id: int, tune: bool = False,
         retune_current: bool = True,
+        progress: Any = None,
     ) -> dict[str, Any]:
         """Fit a trainable committee using held-out member probabilities.
 
@@ -4009,6 +4079,8 @@ class GeometricCoder:
         if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS:
             raise ValueError("This committee aggregation does not require training.")
 
+        if progress is not None:
+            progress("Checking committee member fits")
         states, _ = self._committee_member_states(code_id=int(code_id), committee=committee)
         member_fits: list[dict[str, Any]] = []
         for state in states:
@@ -4025,8 +4097,10 @@ class GeometricCoder:
             member_fits.append(fit)
         self._require_probability_members(member_fits)
         # Missing scores alone do not invalidate a fitted scientific procedure.
+        if progress is not None:
+            progress("Extending member predictions")
         for fit in member_fits:
-            self._extend_classifier_fit_predictions(fit)
+            self._extend_classifier_fit_predictions(fit, **({"progress": progress} if progress is not None else {}))
 
         member_fit_ids = [int(fit["classifier_fit_id"]) for fit in member_fits]
         snapshot = self._committee_training_snapshot(
@@ -4038,11 +4112,13 @@ class GeometricCoder:
         choice = LEARNED_AGGREGATIONS[aggregation]
         explicit_retune = tune and retune_current and bool(choice.tuning_grid)
         if latest is not None and committee_snapshot_matches(latest["training_snapshot"], snapshot) and not explicit_retune:
-            self._extend_classifier_committee_fit_predictions(latest)
+            self._extend_classifier_committee_fit_predictions(latest, **({"progress": progress} if progress is not None else {}))
             return latest
 
         # Each member retains its own geometry and selected fit-time parameters.
         # Do not concatenate feature columns or train on cached in-sample scores.
+        if progress is not None:
+            progress("Preparing committee training evidence")
         annotations = self.database.current_annotations(int(code_id))
         member_data: list[MemberTrainingData] = []
         joint_ids: set[int] | None = None
@@ -4092,6 +4168,8 @@ class GeometricCoder:
                 "Present and two Absent examples; cannot form two stratified folds."
             )
         folds = min(5, minority_count)
+        if progress is not None:
+            progress("Computing out-of-fold member probabilities")
         training_matrix = out_of_fold_probabilities(
             observation_ids=training_ids,
             labels=labels,
@@ -4132,6 +4210,8 @@ class GeometricCoder:
                 ), requested,
             ):
                 anchor = old_snapshot.get("aggregation_fit", {}).get("selected_hyperparameters", requested)
+        if progress is not None:
+            progress("Selecting aggregation hyperparameters")
         selected, diagnostics = select_aggregation_hyperparameters(
             aggregation, anchor, training_matrix, labels, tune=tune,
         )
@@ -4139,6 +4219,8 @@ class GeometricCoder:
             "algorithm": choice.algorithm, "selected_hyperparameters": selected,
             "selection": diagnostics,
         }
+        if progress is not None:
+            progress("Fitting learned aggregation and scoring")
         fitted = fit_classifier(
             algorithm=choice.algorithm,
             hyperparameters=selected,
@@ -4149,6 +4231,8 @@ class GeometricCoder:
         fingerprint = hashlib.sha256(
             json.dumps(snapshot, sort_keys=True).encode("utf-8")
         ).hexdigest()[:16]
+        if progress is not None:
+            progress("Saving committee fit and predictions")
         artifact_path = self.artifacts.save_model(
             f"committee_code_{code_id}_committee_{committee_id}_{fingerprint}_{uuid.uuid4().hex}",
             fitted.estimator,
@@ -4233,7 +4317,7 @@ class GeometricCoder:
         return {"status": "trained", "committee_fit_id": fit["committee_fit_id"]}
 
     def _extend_classifier_committee_fit_predictions(
-        self, fit: Mapping[str, Any]
+        self, fit: Mapping[str, Any], *, progress: Any = None,
     ) -> None:
         """Score observations added after a trainable committee fit was created."""
         committee_fit_id = int(fit["committee_fit_id"])
@@ -4247,7 +4331,7 @@ class GeometricCoder:
         self._require_probability_members(self._committee_fitted_members(fit))
         for member_fit_id in member_fit_ids:
             member_fit = self.database.get_classifier_fit(member_fit_id)
-            self._extend_classifier_fit_predictions(member_fit)
+            self._extend_classifier_fit_predictions(member_fit, **({"progress": progress} if progress is not None else {}))
         member_score_lookup = self.database.classifier_score_maps(member_fit_ids)
         member_score_maps = [member_score_lookup[fit_id] for fit_id in member_fit_ids]
         for scores in member_score_maps:
@@ -4265,7 +4349,11 @@ class GeometricCoder:
         estimator = self.artifacts.load_model(
             self.project_dir, str(fit["artifact_path"])
         )
+        if progress is not None:
+            progress("Scoring additional committee observations")
         probabilities = estimator_probabilities(estimator, scoring_matrix)
+        if progress is not None:
+            progress("Saving additional committee predictions")
         self.database.append_classifier_committee_predictions(
             committee_fit_id,
             [
@@ -5346,6 +5434,7 @@ class GeometricCoder:
         self, *, code_id: int, classifier_fit_ids: Sequence[int],
         score_type: str = "probability",
         compact_for_ui: bool = False,
+        progress: Any = None,
     ) -> dict[str, Any]:
         """Project frozen probability estimates or native decision margins.
 
@@ -5357,6 +5446,8 @@ class GeometricCoder:
         fit_ids = list(dict.fromkeys(int(value) for value in classifier_fit_ids))
         if not fit_ids:
             raise ValueError("Select at least one classifier fit.")
+        if progress is not None:
+            progress("Loading retained prediction scores")
         observations = (
             self.database.list_plot_observations()
             if compact_for_ui else self.database.list_observations()
@@ -5395,6 +5486,8 @@ class GeometricCoder:
         observation_ids = [
             int(observation["observation_id"]) for observation in selected_observations
         ]
+        if progress is not None:
+            progress("Aligning and projecting predictions")
         matrix = np.column_stack(
             [np.asarray([scores[value] for value in observation_ids]) for scores in score_maps]
         )
@@ -5423,6 +5516,8 @@ class GeometricCoder:
                 x, y = coordinates[:, 0], coordinates[:, 1]
             method = "pca"
             axis_titles = ["Classifier-score PC1", "Classifier-score PC2"]
+        if progress is not None:
+            progress("Preparing prediction geometry")
         current_labels = {
             int(row["observation_id"]): str(row["value"])
             for row in self.database.current_annotations(int(code_id))
@@ -5516,6 +5611,7 @@ class GeometricCoder:
         source_kind: str,
         source_id: int,
         threshold: float = 0.5,
+        operation: Any = None,
     ) -> int:
         """Generate a reviewable draft from one classifier or persisted committee."""
         if source_kind not in {"classifier", "committee"}:
@@ -5523,6 +5619,8 @@ class GeometricCoder:
         if not 0.0 <= float(threshold) <= 1.0:
             raise ValueError("threshold must lie in the closed interval [0, 1]")
         self.database.get_code(int(code_id))
+        if operation is not None:
+            operation.report("Reading human evidence and retained scores")
         annotations = self.database.current_annotations(int(code_id))
         human_labels = self._eligible_training_annotations(int(code_id), annotations)
         if not any(row["value"] == "positive" for row in human_labels) or not any(
@@ -5585,29 +5683,37 @@ class GeometricCoder:
             for row in annotations
             if row["unit_id"] is not None
         }
+        if operation is not None:
+            operation.report("Building reviewable proposals")
         proposals = build_apply_proposals(
             unit_ids=unit_ids,
             probabilities=probabilities,
             eligible_unit_ids=[value for value in unit_ids if value not in reviewed_ids],
             threshold=float(threshold),
         )
-        return self.database.register_apply_run(
-            code_id=int(code_id),
-            aggregation=aggregation,
-            source_kind=source_kind,
-            source_id=int(source_id),
-            threshold=float(threshold),
-            classifier_fit_ids=component_fit_ids,
-            committee_fit_id=committee_fit_id,
-            proposals=[
-                {
-                    "unit_id": proposal.unit_id,
-                    "probability": proposal.probability,
-                    "proposed_label": proposal.proposed_label,
-                }
-                for proposal in proposals
-            ],
-        )
+        if operation is not None:
+            operation.report("Saving proposal draft")
+        with operation.commit() if operation is not None else nullcontext():
+            return self.database.register_apply_run(
+                code_id=int(code_id),
+                aggregation=aggregation,
+                source_kind=source_kind,
+                source_id=int(source_id),
+                threshold=float(threshold),
+                classifier_fit_ids=component_fit_ids,
+                committee_fit_id=committee_fit_id,
+                expected_annotation_ids=[int(row["annotation_event_id"]) for row in annotations],
+                expected_eligible_annotation_ids=[int(row["annotation_event_id"]) for row in human_labels],
+                expected_unit_ids=unit_ids,
+                proposals=[
+                    {
+                        "unit_id": proposal.unit_id,
+                        "probability": proposal.probability,
+                        "proposed_label": proposal.proposed_label,
+                    }
+                    for proposal in proposals
+                ],
+            )
 
     def apply_runs(
         self,

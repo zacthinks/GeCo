@@ -278,6 +278,38 @@ def test_working_overlay_browser(tmp_path):
                     assert app._geco_working.status(foreign_id)["state"] == "running"
                     assert app._geco_working.status(ids[-1])["state"] == "rejected"
                     page.wait_for_function("!gecoWorking.busy")
+                # Terminal retention can expire during browser suspension or
+                # lost transport. Hold real status polling while a real
+                # operation completes, then advance the controller clock.
+                page.locator("#working-test-mode").get_by_text("progress", exact=True).click()
+                release.clear()
+                checkpoint_gate.clear()
+                computation_started.clear()
+                page.locator("#working-test-run").click()
+                assert computation_started.wait(10)
+                playwright.expect(bar).to_have_attribute("value", "1")
+                expired_id = ids[-1]
+                page.evaluate("""id => {
+                    const original = window.fetch;
+                    window.workingTestRestoreFetch = () => { window.fetch = original; };
+                    window.fetch = (input, init) => String(input) === '/_geco/working/' + id
+                        ? Promise.reject(new Error('simulated outage'))
+                        : original.call(window, input, init);
+                }""", expired_id)
+                release.set()
+                playwright.expect(page.locator("#working-test-result")).to_have_text(f"{click + 2}:done")
+                overlay.wait_for(state="hidden")
+                controller = app._geco_working
+                original_clock = controller._clock
+                try:
+                    with controller._lock:
+                        controller._clock = lambda: original_clock() + 301
+                        assert controller.status(expired_id) is None
+                    assert page.evaluate("gecoWorking.busy")
+                    page.evaluate("window.workingTestRestoreFetch()")
+                    page.wait_for_function("!gecoWorking.busy")
+                finally:
+                    controller._clock = original_clock
                 # Depart during cancellable computation, then check the server outcome.
                 release.clear()
                 checkpoint_gate.clear()

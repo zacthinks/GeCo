@@ -180,6 +180,7 @@ def create_geometry(
     recipe: str, source_geometry_id: int | None = None,
     source_representation_id: int | None = None,
     parameters: Mapping[str, Any] | None = None,
+    progress: Any = None,
 ) -> GeometryCreationResult:
     """Save one TeAL translation, then register its immutable output in GeCo.
 
@@ -203,6 +204,8 @@ def create_geometry(
 
     # Validate the exact TeAL alias rule before performing an expensive fit.
     operator = _operator_for_recipe(recipe, parameters or {})
+    if progress is not None:
+        progress("Opening linked source")
     with Project.open(path) as teal:
         teal.catalog.validate_artifact_alias(clean)
         links = [
@@ -215,6 +218,8 @@ def create_geometry(
         source = teal.get_artifact(ref["artifact_id"])
         if getattr(source.artifact_type, "value", None) not in {"dense_matrix", "sparse_matrix"}:
             raise ValueError("A source geometry must be a TeAL numerical matrix.")
+        if progress is not None:
+            progress("Computing geometry in TeAL")
         output = teal.translate(
             operator, source,
             memo=(f"GeCo Create Geometry {clean!r}: {recipe} from "
@@ -222,6 +227,8 @@ def create_geometry(
         )["output"]
         if getattr(output.artifact_type, "value", None) not in {"dense_matrix", "sparse_matrix"}:
             raise ValueError("This TeAL transformation did not produce a numerical matrix.")
+        if progress is not None:
+            progress("Validating and registering geometry")
         alias_added = False
         try:
             if clean not in output.aliases:
@@ -897,6 +904,7 @@ def create_view(
     source_representation_id: int | None = None,
     dimensions: int = 2,
     parameters: Mapping[str, Any] | None = None,
+    progress: Any = None,
 ) -> int:
     """Persist one visualization-only 1D/2D numerical representation.
 
@@ -928,6 +936,8 @@ def create_view(
     operator = _operator_for_recipe(
         method, {**(parameters or {}), "n_components": dimensions}
     )
+    if progress is not None:
+        progress("Opening linked source")
     with Project.open(path) as teal:
         teal.catalog.validate_artifact_alias(clean)
         links = [
@@ -942,6 +952,8 @@ def create_view(
         source = teal.get_artifact(ref["artifact_id"])
         if getattr(source.artifact_type, "value", None) not in {"dense_matrix", "sparse_matrix"}:
             raise ValueError("A view source must be a numerical TeAL matrix.")
+        if progress is not None:
+            progress("Computing view in TeAL")
         output = teal.translate(
             operator, source,
             memo=(f"GeCo Create View {clean!r}, {dimensions}D, method={method}, "
@@ -962,6 +974,8 @@ def create_view(
             raise ConfigurationError(
                 "This saved artifact is already a GeCo representation; select it instead."
             )
+        if progress is not None:
+            progress("Validating and registering view")
         alias_added = False
         try:
             if clean not in output.aliases:
@@ -1097,6 +1111,7 @@ def _metadata_encoding(spec: Mapping[str, Any]) -> Any:
 def create_metadata_geometry(
     coder: GeometricCoder, *, name: str, source_representation_id: int,
     metadata_specs: Mapping[str, Mapping[str, Any]],
+    progress: Any = None,
 ) -> GeometryCreationResult:
     """Fit a lazy TeAL FeatureMatrix and register its analytic navigation-only geometry.
 
@@ -1120,6 +1135,8 @@ def create_metadata_geometry(
     from text_analysis_lab.core.query_scope import QueryScope
     from text_analysis_lab.translators import FeatureMatrix
 
+    if progress is not None:
+        progress("Opening linked source")
     with Project.open(path) as teal:
         teal.catalog.validate_artifact_alias(clean)
         links = [
@@ -1146,6 +1163,8 @@ def create_metadata_geometry(
         encodings = {field: _metadata_encoding(metadata_specs[field]) for field in requested}
         # The existing FeatureMatrix preserves source-matrix columns first and
         # appends frozen selected metadata fields in the supplied UI order.
+        if progress is not None:
+            progress("Computing metadata features in TeAL")
         output = teal.translate(
             FeatureMatrix(
                 data_columns=True, metadata_columns=requested,
@@ -1159,6 +1178,8 @@ def create_metadata_geometry(
             raise ValueError("FeatureMatrix did not produce a numerical geometry.")
         if output.primary_key != source.primary_key:
             raise ConfigurationError("FeatureMatrix changed source primary-key alignment.")
+        if progress is not None:
+            progress("Validating and registering metadata geometry")
         with teal.geco.open(str(links[0]["name"])) as linked:
             if output.primary_key != linked.documents.primary_key:
                 raise ConfigurationError(
