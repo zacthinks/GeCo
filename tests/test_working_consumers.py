@@ -339,3 +339,156 @@ def test_apply_teaching_eligibility_change_preserves_draft_and_retry(tmp_path, m
     assert project.apply_run(retry)["classifier_fit_ids"] == [int(fit["classifier_fit_id"])]
     assert project.apply_proposals(prior) == proposals
     assert project.current_annotations(code) == evidence
+
+
+def trained_committee_fixture(project, gid, aggregation):
+    code, first, first_fit = trained_fixture(project)
+    second = project.create_classifier_spec(
+        code_id=code, name="second lexical", geometry_id=gid,
+        hyperparameters={"regularization": 2.0},
+    )
+    second_fit = project.train_classifier(code_id=code, classifier_spec_id=second)
+    committee = project.create_classifier_committee(
+        code_id=code, name="committee", classifier_spec_ids=[first, second],
+        aggregation=aggregation,
+    )
+    return code, first, second, first_fit, second_fit, committee
+
+
+@pytest.mark.parametrize("change", ["membership", "aggregation"])
+def test_apply_fixed_committee_definition_change_rejects_publication(tmp_path, monkeypatch, change):
+    from geometric_coder import project as project_module
+
+    project, gid = project_fixture(tmp_path)
+    code, first, second, _, _, committee = trained_committee_fixture(project, gid, "mean")
+    args = dict(code_id=code, source_kind="committee", source_id=committee)
+    prior = project.create_apply_run(**args)
+    before_run = project.apply_run(prior)
+    runs = project.apply_runs(code_id=code)
+    proposals = project.apply_proposals(prior)
+    evidence = project.current_annotations(code)
+    original_build = project_module.build_apply_proposals
+    members = [first] if change == "membership" else [first, second]
+    aggregation = "maximum" if change == "aggregation" else "mean"
+
+    def change_after_calculation(*args, **kwargs):
+        result = original_build(*args, **kwargs)
+        project.update_classifier_committee(
+            committee, name="committee", classifier_spec_ids=members,
+            aggregation=aggregation,
+        )
+        return result
+
+    monkeypatch.setattr(project_module, "build_apply_proposals", change_after_calculation)
+    with pytest.raises(ValueError, match="committee membership changed"):
+        project.create_apply_run(**args)
+    assert project.apply_runs(code_id=code) == runs
+    assert project.apply_run(prior) == before_run
+    assert project.apply_proposals(prior) == proposals
+    assert project.current_annotations(code) == evidence
+    changed = project.database.get_classifier_committee(committee)
+    assert changed["aggregation"] == aggregation
+    assert [row["classifier_spec_id"] for row in changed["members"]] == members
+
+    monkeypatch.setattr(project_module, "build_apply_proposals", original_build)
+    retry = project.create_apply_run(**args)
+    assert retry != prior
+    result = project.apply_run(retry)
+    assert result["aggregation"] == aggregation
+    expected = [
+        project.database.latest_classifier_fit(
+            classifier_spec_id=spec, code_id=code,
+        )["classifier_fit_id"]
+        for spec in members
+    ]
+    assert sorted(result["classifier_fit_ids"]) == sorted(expected)
+    assert project.apply_run(prior) == before_run
+    assert project.apply_proposals(prior) == proposals
+
+
+def test_apply_retains_learned_committee_fit_members_despite_new_member_fit(tmp_path, monkeypatch):
+    project, gid = project_fixture(tmp_path)
+    code, first, second, first_fit, second_fit, committee = trained_committee_fixture(
+        project, gid, "logistic_stack",
+    )
+    learned = project.train_classifier_committee(code_id=code, committee_id=committee)
+    frozen = [int(first_fit["classifier_fit_id"]), int(second_fit["classifier_fit_id"])]
+    assert learned["training_snapshot"]["member_fit_ids"] == frozen
+    args = dict(code_id=code, source_kind="committee", source_id=committee)
+    prior = project.create_apply_run(**args)
+    before_run = project.apply_run(prior)
+    proposals = project.apply_proposals(prior)
+    evidence = project.current_annotations(code)
+
+    # Explicitly refit one member without changing human evidence or the
+    # learned stacker's fitted state. Apply must use the old stacker scores.
+    spec = project.database.get_classifier_spec(first)
+    project.update_classifier_spec(
+        first, name=spec["name"],
+        hyperparameters={**spec["hyperparameters"], "regularization": 3.0},
+    )
+    newer = project.train_classifier(code_id=code, classifier_spec_id=first)
+    newer_id = int(newer["classifier_fit_id"])
+    assert newer_id != frozen[0]
+    assert project.current_annotations(code) == evidence
+
+    retry = project.create_apply_run(**args)
+    run = project.apply_run(retry)
+    assert run["committee_fit_id"] == int(learned["committee_fit_id"])
+    assert sorted(run["classifier_fit_ids"]) == sorted(frozen)
+    by_unit = {row["unit_id"]: row["probability"] for row in proposals}
+    assert {row["unit_id"]: row["probability"] for row in project.apply_proposals(retry)} == by_unit
+
+    # Direct guard fixture: substitute the newer component identity at the
+    # publication boundary. This must not masquerade as the retained fit.
+    runs = project.apply_runs(code_id=code)
+    register = project.database.register_apply_run
+
+    def wrong_member(**kwargs):
+        assert kwargs["classifier_fit_ids"] == frozen
+        return register(**{**kwargs, "classifier_fit_ids": [newer_id, frozen[1]]})
+
+    monkeypatch.setattr(project.database, "register_apply_run", wrong_member)
+    with pytest.raises(ValueError, match="retained committee fit changed"):
+        project.create_apply_run(**args)
+    assert project.apply_runs(code_id=code) == runs
+    assert project.apply_run(prior) == before_run
+    assert project.apply_proposals(prior) == proposals
+    assert project.current_annotations(code) == evidence
+
+
+@pytest.mark.parametrize("mismatch", ["order", "membership"])
+def test_apply_atomic_universe_snapshot_mismatch_rejects_publication(tmp_path, monkeypatch, mismatch):
+    project, _ = project_fixture(tmp_path)
+    code, spec, fit = trained_fixture(project)
+    args = dict(code_id=code, source_kind="classifier", source_id=spec)
+    prior = project.create_apply_run(**args)
+    before_run = project.apply_run(prior)
+    runs = project.apply_runs(code_id=code)
+    proposals = project.apply_proposals(prior)
+    evidence = project.current_annotations(code)
+    units = [int(row["unit_id"]) for row in project.units()]
+    register = project.database.register_apply_run
+
+    # There is no supported corpus reorder/removal during a running Apply.
+    # Exercise the real transaction guard with a mismatched captured snapshot,
+    # not a destructive edit to the project corpus or its aligned geometry.
+    def stale_universe(**kwargs):
+        assert kwargs["expected_unit_ids"] == units
+        changed = units[::-1] if mismatch == "order" else units[:-1]
+        return register(**{**kwargs, "expected_unit_ids": changed})
+
+    monkeypatch.setattr(project.database, "register_apply_run", stale_universe)
+    with pytest.raises(ValueError, match="atomic observation universe changed"):
+        project.create_apply_run(**args)
+    assert project.apply_runs(code_id=code) == runs
+    assert project.apply_run(prior) == before_run
+    assert project.apply_proposals(prior) == proposals
+    assert project.current_annotations(code) == evidence
+    assert [int(row["unit_id"]) for row in project.units()] == units
+
+    monkeypatch.setattr(project.database, "register_apply_run", register)
+    retry = project.create_apply_run(**args)
+    assert retry != prior
+    assert project.apply_run(retry)["classifier_fit_ids"] == [int(fit["classifier_fit_id"])]
+    assert project.apply_proposals(prior) == proposals
