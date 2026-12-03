@@ -1,5 +1,6 @@
 """Geometric Coder (GeCo)."""
 
+from geometric_coder.frozen_geometry import FrozenGeometryExport
 from geometric_coder.geometry import (
     CountGeometry,
     Geometry,
@@ -25,6 +26,7 @@ __all__ = [
     "SVDGeometry",
     "SentenceTransformerGeometry",
     "ViewSpec",
+    "FrozenGeometryExport",
     "FrozenPredictorExport",
     "GeCoPredictorRef",
     "PredictorBatchOutput",

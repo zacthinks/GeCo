@@ -415,3 +415,27 @@ def test_automatic_training_skips_geometry_missing_a_class(tmp_path: Path) -> No
     assert project.classifier_status(
         code_id=code_id, classifier_spec_ids=[incompatible_spec]
     )["classifiers"][0]["status"] == "not_trained"
+
+
+def test_frozen_external_descriptor_does_not_claim_local_replay(tmp_path: Path) -> None:
+    project = _transforming_external_project(tmp_path)
+    identifier = project.register_external_geometry(
+        name="replayable", external_ref={"artifact": "minilm"},
+        supports_text_transform=True,
+    )
+    export = project.export_geometry(identifier)
+    assert export.name == "replayable"
+    assert export.kind == "external"
+    assert export.external_ref == {"artifact": "minilm"}
+    assert export.feature_width == 2
+    assert export.supports_text_transform
+    assert export.state == {}
+    with pytest.raises(ConfigurationError, match="original provider"):
+        export.transform_texts(["alpha"])
+    project.register_external_geometry(
+        name="no_replay", external_ref={"artifact": "minilm"},
+    )
+    unsupported = project.export_geometry("no_replay")
+    assert not unsupported.supports_text_transform
+    with pytest.raises(ConfigurationError, match="does not support text replay"):
+        unsupported.transform_texts(["alpha"])
