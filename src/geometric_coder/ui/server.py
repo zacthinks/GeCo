@@ -62,6 +62,26 @@ class GeCoServer:
     def closed(self) -> bool:
         return self._closed
 
+    def _representation_state(self) -> str:
+        if self.closed:
+            return "closed"
+        return "running" if self._thread.is_alive() else "not running"
+
+    def __str__(self) -> str:
+        device = self.execution_device
+        return (
+            f"GeCoServer at {self.url} "
+            f"(device={device if device is not None else 'unknown'}, "
+            f"state={self._representation_state()})"
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(url={self.url!r}, "
+            f"execution_device={self.execution_device!r}, "
+            f"state={self._representation_state()!r})"
+        )
+
     def start(self) -> GeCoServer:
         if not self._closed and not self._thread.is_alive():
             self._thread.start()
