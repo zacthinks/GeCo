@@ -18,6 +18,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 from scipy import sparse
+from sklearn.decomposition import TruncatedSVD
 from sklearn.decomposition import PCA
 from sklearn.metrics import accuracy_score, brier_score_loss, log_loss
 from sklearn.metrics.pairwise import cosine_similarity
@@ -44,6 +45,7 @@ from geometric_coder.exceptions import (
     ProjectExistsError,
     ProjectNotFoundError,
 )
+from geometric_coder.frozen_geometry import FrozenGeometryExport, detached_vectorizer
 from geometric_coder.geometry import CountGeometry, SVDGeometry, SentenceTransformerGeometry
 from geometric_coder.apply import aggregate_probabilities, build_apply_proposals
 from geometric_coder.focus import recommend_focus_unit
@@ -1772,6 +1774,81 @@ class GeometricCoder:
         else:
             self._session_runtime_geometries[selected] = restored
         return dict(restored)
+
+    def export_geometry(self, geometry: int | str) -> FrozenGeometryExport:
+        """Export a retained text geometry without fitting or modifying the project.
+
+        External geometries retain only their opaque provider reference. Legacy
+        unpinned sentence encoders cannot establish immutable fit provenance.
+        """
+        record = (
+            self.database.get_geometry(geometry)
+            if isinstance(geometry, int)
+            else self.database.get_geometry_by_name(geometry)
+        )
+        geometry_id = int(record["geometry_id"])
+        name = str(record["name"])
+        config = dict(record["config"])
+        kind = str(config.get("type"))
+        external = record["storage_kind"] == "external"
+        width = self.database.representation_for_legacy("geometry", geometry_id)["dimensions"]
+        if width is None:
+            width = self.geometry_matrix(geometry_id).shape[1]
+        if int(width) < 1:
+            raise ConfigurationError(f"Geometry {name!r} has no retained feature width.")
+        state: dict[str, Any] = {}
+        dependencies: tuple[FrozenGeometryExport, ...] = ()
+        if external:
+            kind = "external"
+        else:
+            if not record["supports_text_transform"]:
+                raise ConfigurationError(f"Geometry {name!r} has no fitted text transform.")
+            retained = self.artifacts.load_geometry_state(
+                self.project_dir, record["state_path"]
+            )
+            if kind == "count":
+                state = {"vectorizer": detached_vectorizer(retained, int(width))}
+            elif kind == "sentence_transformer":
+                revision = config.get("revision")
+                if not revision or retained != {"model_revision": revision}:
+                    raise ConfigurationError(
+                        f"Geometry {name!r} lacks a verified immutable fitted model revision; "
+                        "historical sentence encoder export is unsupported."
+                    )
+                state = dict(retained)
+            elif kind == "svd":
+                names = record["dependency_names"]
+                if len(names) != 1:
+                    raise ConfigurationError(f"Geometry {name!r} requires one SVD source.")
+                dependencies = (self.export_geometry(str(names[0])),)
+                reducer = retained.get("reducer")
+                if not isinstance(reducer, TruncatedSVD) or not hasattr(reducer, "components_"):
+                    raise ConfigurationError(f"Geometry {name!r} lacks a fitted SVD reducer.")
+                if reducer.components_.shape != (int(width), dependencies[0].feature_width):
+                    raise ConfigurationError(f"Geometry {name!r} has incompatible SVD dimensions.")
+                state = {"reducer": reducer}
+            else:
+                raise ConfigurationError(f"Unsupported text geometry kind {kind!r}.")
+        return FrozenGeometryExport(
+            format_version=1,
+            geometry_id=geometry_id,
+            name=name,
+            kind=kind,
+            feature_width=int(width),
+            matrix_sparse=bool(record["matrix_sparse"]),
+            supports_query=bool(record["supports_query"]),
+            supports_text_transform=bool(record["supports_text_transform"]),
+            configuration=config,
+            provenance={
+                "geco_version": __version__,
+                "geometry_id": geometry_id,
+                "geometry_name": name,
+                "storage_kind": str(record["storage_kind"]),
+            },
+            external_ref=record["external_ref"] if external else None,
+            state=state,
+            dependencies=dependencies,
+        )
 
     def transform_query(
         self,
