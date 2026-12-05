@@ -1,11 +1,23 @@
 """Real Explore rerank Run/Abort/Run and cache-only Load through Chromium."""
 from __future__ import annotations
 
+import json
 import threading
 
 import numpy as np
 import pandas as pd
 import pytest
+
+
+def _saved_row(page, signed_id):
+    """Identify a row by the agreed stable action ID, not its display label."""
+    button_id = json.dumps(
+        {"index": signed_id, "type": "semantic-load-query"},
+        sort_keys=True, separators=(",", ":"),
+    )
+    return page.locator("#semantic-load-list .saved-filter-set-row").filter(
+        has=page.locator(f"button[id='{button_id}']")
+    )
 
 
 def test_reranking_browser(tmp_path, monkeypatch):
@@ -58,7 +70,7 @@ def test_reranking_browser(tmp_path, monkeypatch):
                 page.goto(server.url)
                 page.locator("#semantic-query").wait_for(state="visible")
                 page.locator("#semantic-load-open").click()
-                page.get_by_text("Reranking · " + model_id, exact=False).wait_for()
+                _saved_row(page, -prior["result_id"]).wait_for()
                 page.locator("#semantic-load-list").get_by_role("button", name="Load", exact=True).click()
                 playwright.expect(page.locator("#semantic-search-status")).to_contain_text("1/20")
                 assert calls == []
@@ -112,14 +124,14 @@ def test_reranking_browser(tmp_path, monkeypatch):
                     ).fetchone()[0]
                     con.execute("UPDATE semantic_search_results SET coverage_blob=? WHERE result_id=?",
                                 (b"invalid coverage", partial_id))
-                rows.filter(has_text=partial_model).get_by_role("button", name="Load", exact=True).click()
+                _saved_row(page, -partial_id).get_by_role("button", name="Load", exact=True).click()
                 playwright.expect(page.locator("#semantic-load-status")).to_contain_text("Cannot load reranking")
                 playwright.expect(page.locator("#semantic-search-status")).to_contain_text("20/20")
                 assert len(calls) == calls_before
                 with project.database.connect() as con:
                     con.execute("UPDATE semantic_search_results SET coverage_blob=? WHERE result_id=?",
                                 (coverage, partial_id))
-                rows.filter(has_text=partial_model).get_by_role("button", name="Load", exact=True).click()
+                _saved_row(page, -partial_id).get_by_role("button", name="Load", exact=True).click()
                 playwright.expect(page.locator("#semantic-search-status")).to_contain_text("3/20")
                 playwright.expect(page.locator("#semantic-search-status")).to_contain_text(partial_model)
                 assert len(calls) == calls_before
@@ -247,7 +259,7 @@ def test_reranking_browser(tmp_path, monkeypatch):
                 assert cache.find_rerank("q", model_id) is not None
                 assert cache.find_rerank("q", partial_model) is not None
                 page.once("dialog", lambda dialog: dialog.accept())
-                rows.filter(has_text=partial_model).get_by_role("button", name="Delete", exact=True).click()
+                _saved_row(page, -partial_id).get_by_role("button", name="Delete", exact=True).click()
                 playwright.expect(rows).to_have_count(1)
                 assert cache.find_rerank("q", partial_model) is None
                 assert cache.find_rerank("q", model_id) is not None
@@ -331,4 +343,341 @@ def test_reranking_browser(tmp_path, monkeypatch):
                 assert len(calls) == calls_before
             finally:
                 gate.set()
+                browser.close()
+
+
+
+def test_saved_semantic_load_dialog_browser(tmp_path, monkeypatch):
+    """Unified catalog controls operate on saved identities, not science state."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    from geometric_coder import CountGeometry, GeometricCoder, reranking
+    from geometric_coder.ui.app import create_app
+    from geometric_coder.ui.server import GeCoServer
+
+    project = GeometricCoder.create(
+        project_dir=tmp_path / "saved-search-dialog.geco",
+        data=pd.DataFrame({"id": list(range(20)), "text": [f"word {i}" for i in range(20)]}),
+        keys=["id"], text="text", metadata=[],
+        geometries={"lexical": CountGeometry(lemmatize=False, weighting="tfidf")},
+    )
+    cache = project.saved_semantic_searches
+    gid = int(project.database.get_geometry_by_name("lexical")["geometry_id"])
+    model = reranking.RERANK_MODELS[0][0]
+    custom_model = "research-lab/" + "custom-reranker-" + "m" * 45
+    other_model = reranking.RERANK_MODELS[1][0]
+    shared = "alpha [x]"
+    long_query = "Middle " + "unbroken" * 40
+    calls = []
+
+    def unexpected_inference(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("Saved catalog interaction must not run inference")
+
+    monkeypatch.setattr(reranking, "_load_model", unexpected_inference)
+    monkeypatch.setattr(project, "semantic_search", unexpected_inference)
+    app = create_app(project, device="cpu")
+
+    def rerank(query, model_id, positions, scores):
+        return cache.store_rerank(
+            cache.capture_rerank(query, model_id), positions, scores, provenance={},
+        )
+
+    with GeCoServer(app, host="127.0.0.1", port=0).start() as server:
+        with playwright.sync_playwright() as runner:
+            browser = runner.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.set_default_timeout(15000)
+            try:
+                page.goto(server.url)
+                page.locator("#semantic-query").wait_for(state="visible")
+                modal = page.locator("#semantic-load-modal")
+                listing = page.locator("#semantic-load-list")
+                rows = listing.locator(".saved-filter-set-row")
+                loads = listing.get_by_role("button", name="Load", exact=True)
+                status = page.locator("#semantic-search-status")
+
+                def open_dialog():
+                    page.locator("#semantic-load-open").click()
+                    playwright.expect(modal).to_be_visible()
+
+                def close_dialog():
+                    page.locator("#semantic-load-close").click()
+                    playwright.expect(modal).to_be_hidden()
+
+                def set_control(control, value):
+                    # Match existing browser fixtures: Dash's public set_props
+                    # exercises real callbacks without depending on dropdown
+                    # widget internals or keyboard behavior.
+                    page.evaluate(
+                        "([id, value]) => dash_clientside.set_props(id, {value})",
+                        [control, value],
+                    )
+
+                def order(*groups):
+                    # A group of multiple IDs is a genuine sort tie. Require
+                    # the correct global group order and membership, without
+                    # inventing an unspecified tie-break direction.
+                    page.wait_for_function(
+                        """groups => {
+                            const ids = [...document.querySelectorAll(
+                                '#semantic-load-list button'
+                            )].filter(b => b.textContent.trim() === 'Load')
+                              .map(b => JSON.parse(b.id).index);
+                            if (ids.length !== groups.flat().length) return false;
+                            let offset = 0;
+                            return groups.every(group => {
+                                const actual = ids.slice(offset, offset + group.length);
+                                offset += group.length;
+                                return new Set(actual).size === group.length &&
+                                    actual.every(id => group.includes(id));
+                            });
+                        }""", arg=[list(group) for group in groups],
+                    )
+                    playwright.expect(loads).to_have_count(sum(map(len, groups)))
+                    return loads.evaluate_all(
+                        "buttons => buttons.map(b => JSON.parse(b.id).index)"
+                    )
+
+                def filter_query(value):
+                    page.locator("#semantic-load-search").fill(value)
+                    page.locator("#semantic-load-search").press("Tab")
+
+                def confirm_delete(signed_id, accept):
+                    # Both dismissal and acceptance must reach the real
+                    # browser confirmation dialog, not a mocked callback.
+                    page.once("dialog", lambda dialog: (
+                        dialog.accept() if accept else dialog.dismiss()
+                    ))
+                    with page.expect_event("dialog"):
+                        _saved_row(page, signed_id).get_by_role(
+                            "button", name="Delete", exact=True,
+                        ).click()
+
+                open_dialog()
+                playwright.expect(listing).to_contain_text("No saved semantic searches")
+                playwright.expect(rows).to_have_count(0)
+                empty_message = listing.inner_text()
+                close_dialog()
+
+                # Fix actual persisted dates; do not depend on clock ticks or
+                # insertion order. Cosine dates belong to query creation,
+                # not its (deliberately different) cached result timestamp.
+                shared_cosine = cache.store(shared, gid, np.linspace(0., 1., 20))
+                main_rid = rerank(shared, model, [0, 2, 4], [-2., 0., 2.])
+                custom_rid = rerank(shared, custom_model, [1, 3], [7., 8.])
+                zulu = cache.store("Zulu", gid, np.linspace(1., 0., 20))
+                beta = rerank("Beta [x]", other_model, [5], [1.])
+                middle = rerank(long_query, other_model, [6], [1.])
+
+                def stamp(day):
+                    return f"2026-01-{day:02d}T12:34:56.000Z"
+
+                with project.database.connect() as con:
+                    for qid, day in [(shared_cosine, 2), (zulu, 6)]:
+                        con.execute(
+                            "UPDATE semantic_queries SET created_at=? WHERE query_id=?",
+                            (stamp(day), qid),
+                        )
+                    con.execute(
+                        "UPDATE semantic_search_results SET created_at=? WHERE query_id=? AND method='cosine'",
+                        (stamp(9), shared_cosine),
+                    )
+                    for rid, day in [(main_rid, 5), (custom_rid, 5), (beta, 1), (middle, 3)]:
+                        con.execute(
+                            "UPDATE semantic_search_results SET created_at=? WHERE result_id=?",
+                            (stamp(day), rid),
+                        )
+
+                initial_catalog = (cache.queries(), cache.rerank_results())
+                twins = (-main_rid, -custom_rid)
+                all_shared = (shared_cosine, *twins)
+                newest = ((zulu,), twins, (-middle,), (shared_cosine,), (-beta,))
+                oldest = ((-beta,), (shared_cosine,), (-middle,), twins, (zulu,))
+                az = (all_shared, (-beta,), (-middle,), (zulu,))
+                za = ((zulu,), (-middle,), (-beta,), all_shared)
+
+                open_dialog()
+                first_order = order(*newest)
+                for signed_id, method in [
+                    (shared_cosine, "Cosine similarity"), (zulu, "Cosine similarity"),
+                    (-main_rid, "Reranking"), (-custom_rid, "Reranking"),
+                    (-beta, "Reranking"), (-middle, "Reranking"),
+                ]:
+                    row = _saved_row(page, signed_id)
+                    playwright.expect(row).to_contain_text(method)
+                    playwright.expect(row).to_contain_text("2026")
+                    assert "T12:34:56" not in row.inner_text()
+                    # Load and Delete must carry the same signed identity.
+                    delete = row.get_by_role("button", name="Delete", exact=True)
+                    assert json.loads(delete.get_attribute("id")) == {
+                        "index": signed_id, "type": "semantic-delete-query",
+                    }
+                for rid, identifier, count in [
+                    (main_rid, model, "3/20"), (custom_rid, custom_model, "2/20"),
+                ]:
+                    row = _saved_row(page, -rid)
+                    assert count in row.inner_text().replace(" ", "")
+                    # Full model ID may live in visible text, title, or an
+                    # accessibility label; don't lock in presentation markup.
+                    accessible = row.evaluate(
+                        """row => [row.textContent, ...[row, ...row.querySelectorAll('*')]
+                            .flatMap(e => [e.getAttribute('title'), e.getAttribute('aria-label')])]
+                            .filter(Boolean).join('\\n')"""
+                    )
+                    assert identifier in accessible
+                playwright.expect(_saved_row(page, -middle)).to_contain_text(long_query)
+                assert listing.evaluate("e => e.scrollWidth <= e.clientWidth + 2")
+
+                set_control("semantic-load-sort", "oldest")
+                order(*oldest)
+                set_control("semantic-load-sort", "az")
+                az_first = order(*az)
+                set_control("semantic-load-sort", "za")
+                order(*za)
+                set_control("semantic-load-sort", "az")
+                assert order(*az) == az_first
+                set_control("semantic-load-sort", "newest")
+                assert order(*newest) == first_order
+
+                # Case-insensitive, trimmed, literal filtering, across both
+                # methods. Brackets are intentionally a regex metacharacter.
+                filter_query("  [X]  ")
+                order(twins, (shared_cosine,), (-beta,))
+                filter_query("  ALPHA [X] ")
+                order(twins, (shared_cosine,))
+                set_control("semantic-load-method", "cosine")
+                order((shared_cosine,))
+                set_control("semantic-load-method", "rerank")
+                order(twins)
+                set_control("semantic-load-method", "all")
+                order(twins, (shared_cosine,))
+                filter_query("cross-encoder")
+                order()
+                assert listing.inner_text().strip()
+                assert listing.inner_text() != empty_message
+                playwright.expect(listing).to_contain_text("match", ignore_case=True)
+                filter_query("")
+                order(*newest)
+                assert (cache.queries(), cache.rerank_results()) == initial_catalog
+                playwright.expect(status).to_have_text("")
+                assert calls == []
+
+                # Load the custom duplicate first, proving that identity is
+                # not collapsed to the curated model with the same query.
+                _saved_row(page, -custom_rid).get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(modal).to_be_hidden()
+                playwright.expect(status).to_contain_text(custom_model)
+                playwright.expect(status).to_contain_text("2/20")
+                open_dialog()
+                filter_query("")
+                set_control("semantic-load-method", "all")
+                set_control("semantic-load-sort", "newest")
+                order(*newest)
+
+                # Select a particular duplicate query/model through its signed
+                # row; subsequent filter/sort/refresh must preserve this map.
+                _saved_row(page, -main_rid).get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(modal).to_be_hidden()
+                playwright.expect(status).to_contain_text(model)
+                playwright.expect(status).to_contain_text("3/20")
+                playwright.expect(page.locator("#semantic-query")).to_have_value(shared)
+                playwright.expect(page.locator("#nav-most-similar")).to_have_text("Most relevant")
+
+                def map_ready(count):
+                    page.wait_for_function(
+                        """count => {
+                            const d = document.querySelector('#geometry-map .js-plotly-plot')?.data;
+                            return d?.[1]?.customdata?.length === count &&
+                                d?.[4]?.name === 'Unscored' && d[4].customdata.length === 17;
+                        }""", arg=count,
+                    )
+
+                map_ready(3)
+                set_control("semantic-range-slider", [-1, 1])
+                map_ready(1)
+                def active_preserved():
+                    playwright.expect(status).to_contain_text(model)
+                    playwright.expect(status).to_contain_text("3/20")
+                    playwright.expect(page.locator("#semantic-query")).to_have_value(shared)
+                    map_ready(1)
+                    assert calls == []
+
+                open_dialog()
+                filter_query("[x]")
+                set_control("semantic-load-method", "rerank")
+                set_control("semantic-load-sort", "oldest")
+                order((-beta,), twins)
+                active_preserved()
+                confirm_delete(-custom_rid, accept=False)
+                order((-beta,), twins)
+                assert cache.find_rerank(shared, custom_model)["result_id"] == custom_rid
+                active_preserved()
+                confirm_delete(-custom_rid, accept=True)
+                # Refresh should keep query/method/sort; otherwise other rows
+                # would reappear, including the same-query cosine entry.
+                order((-beta,), (-main_rid,))
+                playwright.expect(page.locator("#semantic-load-search")).to_have_value("[x]")
+                playwright.expect(modal).to_be_visible()
+                assert cache.find_rerank(shared, custom_model) is None
+                assert cache.find_rerank(shared, model)["result_id"] == main_rid
+                assert cache.find(shared, gid) is not None
+                active_preserved()
+
+                # A row removed after rendering must not load a replacement or
+                # silently clear the current search.
+                filter_query("Beta")
+                order((-beta,))
+                cache.delete_rerank(beta)
+                _saved_row(page, -beta).get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(page.locator("#semantic-load-status")).to_contain_text(
+                    "no longer available", ignore_case=True,
+                )
+                playwright.expect(modal).to_be_visible()
+                active_preserved()
+                close_dialog()
+
+                # Force the public refresh store after close, as a late
+                # delete/refresh callback could do. Wait for its server
+                # response rather than sleeping; it must not reopen the modal.
+                with page.expect_response(
+                    lambda response: "/_dash-update-component" in response.url
+                    and "semantic-load-refresh.data" in (
+                        response.request.post_data_json or {}
+                    ).get("changedPropIds", [])
+                ) as refresh_response:
+                    page.evaluate(
+                        "dash_clientside.set_props('semantic-load-refresh', {data: 99})"
+                    )
+                refresh_response.value.finished()
+                page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+                playwright.expect(modal).to_be_hidden()
+                active_preserved()
+
+                # Cache-only cosine Load and scoped delete of the same text:
+                # remove all cosine caches but keep the exact rerank result.
+                open_dialog()
+                filter_query("alpha")
+                set_control("semantic-load-method", "cosine")
+                order((shared_cosine,))
+                _saved_row(page, shared_cosine).get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(modal).to_be_hidden()
+                playwright.expect(page.locator("#nav-most-similar")).to_have_text("Most similar")
+                playwright.expect(page.locator("#semantic-range-wrap")).to_be_visible()
+                page.wait_for_function("!gecoWorking.busy")
+                assert cache.find(shared, gid)["scores"] == np.linspace(0., 1., 20).tolist()
+                assert calls == []
+                open_dialog()
+                filter_query("alpha")
+                set_control("semantic-load-method", "cosine")
+                order((shared_cosine,))
+                confirm_delete(shared_cosine, accept=True)
+                order()
+                playwright.expect(listing).to_contain_text("match", ignore_case=True)
+                assert cache.query_id(shared) is None
+                assert cache.find_rerank(shared, model)["result_id"] == main_rid
+                assert cache.find("Zulu", gid) is not None
+                assert calls == []
+                playwright.expect(modal).to_be_visible()
+                close_dialog()
+            finally:
                 browser.close()
