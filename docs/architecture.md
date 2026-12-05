@@ -36,7 +36,7 @@ The project-level accessors `geometry_matrix(...)` and `view_coordinates(...)` r
 
 ## Explore, Develop, and Apply & Review
 
-**Explore** manages navigation, text and context reading, sessions, filters, search state, and linked memos. A document counts as visited when it becomes focal, not merely because it appeared on a map. Submitted semantic-search queries are saved project-wide, with similarity results cached per query and eligible geometry. Switching views reuses valid cached results; switching geometries computes scores only when needed. Saved queries can be loaded or deleted, and the Python API retains explicit multi-geometry searches.
+**Explore** manages navigation, text and context reading, sessions, filters, search state, and linked memos. A document counts as visited when it becomes focal, not merely because it appeared on a map. Submitted semantic-search queries are saved project-wide, with similarity results cached per query and eligible geometry. Switching views reuses valid cached results; switching geometries computes scores only when needed. Saved cosine queries can be loaded or deleted, and the Python API retains explicit multi-geometry searches. Query–document reranking is a second method in the same catalog, independent of geometry. See [semantic search](semantic-search.md) for its scientific and storage contract.
 
 **Develop** connects researcher-defined codes to their own classifiers and committees. Training maintains current fitted model state and prediction caches while preserving the separation between human judgments and machine suggestions.
 
@@ -112,3 +112,100 @@ The intended division of responsibility is GeCo for the research interface and m
 Random forest is an individual classifier family for signed or nonnegative sparse and dense geometries. It uses scikit-learn on CPU with one estimator worker, 100 trees, depth 8, minimum leaf size 1, square-root feature sampling, balanced class weights, seed 0 and threshold 0.5 by default. The creation dialog accepts an unlimited depth, a positive feature count, a feature fraction in (0, 1], sqrt, log2 or all features, and optional unweighted fitting. Feature-column normalization and native decision margins are not supported. Native probabilities are exploratory estimates, not evidence of population calibration.
 
 Optional cross-validation retains the saved configuration as the first candidate and evaluates at most eight additional joint depth/leaf/feature settings, with tree count, seed, weight and threshold fixed. At five feasible folds this is at most 45 CV fits and one final fit; validation scores use held-out labeled rows rather than the corpus. Larger forests, unrestricted depth and all-feature splits can be expensive, particularly for wide sparse geometries. The ordinary classifier lifecycle, probability threshold, frozen export and compatible committee membership are unchanged.
+
+## Optional working-overlay operation context
+
+The standard Dash workspace retains its targeted, delayed working indicator. A callback
+may opt into progress, cooperative cancellation, both, or neither. Ordinary callbacks
+need no changes. Use the existing targeted output (or add the new output to the global
+loading target list); the indicator remains driven by Dash until the callback returns.
+
+For a user-initiated operation, a clientside callback calls
+`await window.gecoWorking.start()` and stores the returned opaque ID with the captured
+request parameters in an in-memory Store. If it returns null, return
+`window.dash_clientside.no_update` for the request (duplicate start or registration
+failure); the caller may report that no new operation was submitted. The read-only
+`window.gecoWorking.busy` flag is available for guarded controls. Use an async
+clientside callback. A lightweight server registration is an admission ticket, not
+a queue: a pending ticket is valid for 60 seconds and must be consumed by the
+callback. No overlay transition or pre-admission status poll releases an active
+identity. The ticket expiry is enforced server-side, so expired requests cannot
+execute late. A correlated result can call `window.gecoWorking.finish(id)`
+to discard an unused ticket; this never detaches active computation. Otherwise
+terminal polling clears the identity after the loader hides. A callback transport
+failure before admission recovers when its unused ticket expires. A lost registration
+response submits no callback and attempts to discard the ticket. Its server callback uses:
+
+```python
+from geometric_coder.ui.working import OperationCancelled, WorkingBusy
+
+try:
+    with app._geco_working.operation(
+        operation_id, progress=True, cancellable=True, registered=True
+    ) as operation:
+        operation.report("Scoring", 0, number_of_batches, "batches")
+        for index, batch in enumerate(batches):
+            operation.checkpoint()
+            score(batch)
+            operation.report("Scoring", index + 1, number_of_batches, "batches")
+        with operation.commit():
+            publish_atomically()
+except OperationCancelled:
+    # Return canceled status and preserve the prior result.
+    ...
+except WorkingBusy as error:
+    # Return a comprehensible busy/expired status; preserve prior results.
+    ...
+```
+
+Report stage only if counts are unknown; never fabricate a percentage. Report counts
+must be integral, bounded and monotonic within a stage, with a fixed total once known.
+The optional `commit()` context arbitrates Abort against final publication, not database
+rollback: consumers own atomic transactions, validation of captured inputs, and cleanup.
+Wrap the entire final transaction, including its exit/commit, in this context.
+Check cancellation between meaningful units and before publication. Native calls cannot
+be interrupted. A commit that has begun cannot subsequently be canceled. A read-only
+operation can omit commit; normal exit arbitrates against pending cancellation.
+
+The launch-local controller admits one opted-in operation at a time; it does not serialize
+legacy callbacks, separate launches or direct project APIs. The existing synchronous
+request thread retains its device and database/provider connection policy. Poll and Abort
+use separate lightweight HTTP requests and the opaque operation ID. Browser departure
+requests Abort where supported; a 60-second heartbeat lease also protects against
+disconnection at the next cooperative checkpoint. Background-tab timer throttling,
+system sleep or a transient outage can also exceed the lease; a late heartbeat
+cannot reverse an accepted stop. A departure beacon before admission is best effort;
+ticket expiry is the fallback. Abort immediately acknowledges the local request,
+then displays server-confirmed Stopping or Finishing, or unconfirmed/retry status
+if transport fails. A lost response is not proof that cancellation was rejected.
+Terminal snapshots are retained at
+most five minutes and 32 entries, with no scientific results stored in the controller.
+Closing the launch rejects further admissions and signals Abort to eligible work; an
+opaque native call can still finish on its original request thread after HTTP shutdown.
+This is not a distributed scheduler or a guarantee of arbitrary concurrent-writer safety.
+
+
+### Existing-operation capabilities
+
+The following long-running actions use the same overlay as reranking, with actual
+stage labels (not estimated percentages) when an algorithm or provider is opaque.
+
+| Action | Working progress | Abort and publication semantics |
+| --- | --- | --- |
+| Linked text, derived, metadata geometries, linked views and Topic Models | Provider loading, transformation, registration | Progress only; TeAL may publish reusable artifacts or aliases before final registration. |
+| Local 2D view | Geometry loading, projection fitting, saving | Abort before unique local artifact publication. Failed registration removes only the new files. |
+| Uncached cosine search | Geometry loading, query transformation, scoring, saving | Abort before score-cache publication. The saved query registration itself is retained; query ID and cosine generation guard publication. Cached scores do not require recomputation. |
+| Explicit classifier, Train All, learned committee and Scale training | Evidence, tuning, model fitting, scoring, publication; Scale acquisition refresh | Progress only. Configuration, derived vectors, member scores or individual fits can become durable before the workflow ends. |
+| Scale bootstrap and teaching examples | Confirmed human comparisons / saved example, derived vectors, optional assessment | Progress only. Human evidence must remain authoritative. |
+| Explicit prediction geometry refresh | Retained predictions, projection, result preparation | Abort before replacing the displayed result; score-type changes retain their ordinary callback behavior. |
+| Apply draft generation | Read evidence and frozen scores, build proposals, save draft | Abort before atomic draft publication. Revalidate evidence, ordered unit identity and frozen source membership in the write transaction; prior drafts and human judgments are untouched. |
+
+An accepted Abort may wait for an opaque fit, provider transform or vectorized
+scoring call to return. It does not roll back earlier independent scientific
+actions. Ordinary navigation, individual judgments, saved-evidence auto-training
+(which retains the existing loading indicator), incidental cache preparation,
+saved-analysis reads, standalone Focus and startup keep their existing execution
+semantics. The explicit-click adapter captures request State at the initiating
+click and discards unused admission tickets on early validation returns. It is not
+a task scheduler. Routine tests use small local fixtures rather than downloading
+pretrained models.

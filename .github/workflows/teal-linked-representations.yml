@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - main
+      - integration/v0.17.0
       - scaling
   workflow_dispatch:
 

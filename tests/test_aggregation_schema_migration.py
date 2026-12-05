@@ -158,7 +158,7 @@ def test_populated_21_preserves_rows_constraints_and_fits(populated):
         assert not con.execute("PRAGMA foreign_key_check").fetchall()
         for table, rows in before.items():
             if table == "project":
-                assert con.execute("SELECT schema_version FROM project").fetchone()[0] == 22
+                assert con.execute("SELECT schema_version FROM project").fetchone()[0] == 23
             else:
                 assert _rows(con, table, columns if table == "classifier_committees" else "*") == rows, table
         assert _rows(con, "current_annotations") == annotations
@@ -221,7 +221,7 @@ def test_concurrent_21_open_rebuilds_once(populated, monkeypatch):
             future.result(timeout=15)
     assert calls == [1]
     with sqlite3.connect(path) as con:
-        assert con.execute("SELECT schema_version FROM project").fetchone()[0] == 22
+        assert con.execute("SELECT schema_version FROM project").fetchone()[0] == 23
         assert not con.execute("PRAGMA foreign_key_check").fetchall()
 
 

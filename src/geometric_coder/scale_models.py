@@ -244,6 +244,7 @@ def train_scale_model(
     project: Any, scale_id: int, *,
     estimator_factory: Callable[..., Any] | None = None,
     tune: bool = False, retune_current: bool = False, folds: int = 5,
+    progress: Any = None,
 ) -> dict[str, Any]:
     """Train explicitly or at a saved-evidence boundary; reuse an unchanged fit.
 
@@ -253,6 +254,8 @@ def train_scale_model(
     """
     if retune_current and not tune:
         raise ValueError("retune_current requires tune=True")
+    if progress is not None:
+        progress("Checking retained Scale fit")
     status = scale_model_status(project, int(scale_id))
     if status["status"] == "current" and not (tune and retune_current):
         return {**status, "reused": True, "training_selection": {
@@ -281,6 +284,8 @@ def train_scale_model(
         }
 
     geometry_id = int(snapshot["geometry"]["geometry_id"])
+    if progress is not None:
+        progress("Preparing comparison evidence and features")
     training = build_scale_training_data(
         project, int(scale_id), geometry_id, comparisons=events
     )
@@ -297,6 +302,8 @@ def train_scale_model(
         "selected_hyperparameters": parameters,
     }
     if tune:
+        if progress is not None:
+            progress("Selecting Scale hyperparameters by cross-validation")
         selection = _select_scale_hyperparameters(
             training, reference, parameters, constructor, folds=int(folds)
         )
@@ -312,6 +319,8 @@ def train_scale_model(
             assert spec is not None
             snapshot, _ = _training_snapshot(project, scale_id, spec)
     model = constructor(**parameters)
+    if progress is not None:
+        progress("Optimizing Scale model")
     model.fit(
         training.features, training.pairs, training.outcomes,
         reference_X=reference,
@@ -320,6 +329,8 @@ def train_scale_model(
         raise RuntimeError(
             f"Scale optimization failed: {getattr(model, 'message_', 'unknown reason')}"
         )
+    if progress is not None:
+        progress("Preparing Scale posterior")
     posterior_error = None
     if callable(getattr(model, "build_posterior", None)):
         try:
@@ -346,6 +357,8 @@ def train_scale_model(
         "posterior_error": posterior_error,
         "interpretation": "Exploratory, model-dependent scalar projection; not validated measurement.",
     }
+    if progress is not None:
+        progress("Saving Scale fit")
     fingerprint = _json_digest(snapshot)
     path: str | None = None
     try:
@@ -379,6 +392,8 @@ def train_scale_model(
     acquisition: dict[str, Any]
     try:
         from geometric_coder.scale_recommendations import refresh_scale_acquisition
+        if progress is not None:
+            progress("Refreshing acquisition ranking")
         acquisition = refresh_scale_acquisition(project, int(scale_id))
     except (ArithmeticError, ValueError, RuntimeError, OSError, KeyError,
             ImportError, np.linalg.LinAlgError) as error:

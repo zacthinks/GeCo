@@ -83,13 +83,42 @@ def test_predictor_browser(tmp_path):
                 assert page.locator("#focus-committee-dropdown").inner_text().find("Browser tree") >= 0
                 tune = page.locator("#focus-tune-hyperparameters input")
                 tune.uncheck()
+                # Hold the first operation's poll response at the browser, not
+                # its actual training or server completion. This deterministically
+                # recreates a stale local admission ticket after a successful fit.
+                page.evaluate("""() => {
+                    const original = window.fetch;
+                    window.predictorTickets = [];
+                    window.restorePredictorFetch = () => { window.fetch = original; };
+                    window.fetch = async (...args) => {
+                        const url = String(args[0]);
+                        const response = await original(...args);
+                        if (url.includes('/_geco/working/') && url.endsWith('/register')) {
+                            window.predictorTickets.push(url.split('/').at(-2));
+                        }
+                        if (window.predictorTickets.length === 1 &&
+                            url === '/_geco/working/' + window.predictorTickets[0] &&
+                            !window.releasePredictorPoll) {
+                            await new Promise(resolve => { window.releasePredictorPoll = resolve; });
+                        }
+                        return response;
+                    };
+                }""")
                 page.locator("#focus-train-committee").click()
+                page.wait_for_function("typeof window.releasePredictorPoll === 'function'")
                 page.wait_for_function("() => document.querySelector('#focus-committee-badge')?.innerText === 'Current'")
                 first = project.database.latest_classifier_committee_fit(committee_id=cid, code_id=code)
                 assert first["training_snapshot"]["aggregation_fit"]["selection"]["method"] == "fixed"
+                first_ticket = page.evaluate("window.predictorTickets[0]")
+                assert app._geco_working.status(first_ticket)["state"] == "succeeded"
+                assert page.evaluate("gecoWorking.busy"), "first terminal state must still be locally unobserved"
                 tune.check()
                 page.locator("#focus-train-committee").click()
                 page.wait_for_function("(id) => document.querySelector('#focus-committee-train-status')?.innerText.includes('Trained learned committee aggregation #') && !document.querySelector('#focus-committee-train-status').innerText.includes('#' + id + '.')", arg=first["committee_fit_id"])
+                tickets = page.evaluate("window.predictorTickets")
+                assert len(tickets) == 2 and tickets[0] != tickets[1]
+                assert app._geco_working.status(tickets[1])["state"] == "succeeded"
+                page.evaluate("window.releasePredictorPoll(); window.restorePredictorFetch()")
                 second = project.database.latest_classifier_committee_fit(committee_id=cid, code_id=code)
                 assert second["committee_fit_id"] != first["committee_fit_id"]
                 assert second["training_snapshot"]["aggregation_fit"]["selection"]["method"] == "oof_matrix_cv"
@@ -104,6 +133,7 @@ def test_predictor_browser(tmp_path):
                 print("Browser errors:", errors)
                 raise
             finally:
+                page.evaluate("window.releasePredictorPoll?.(); window.restorePredictorFetch?.()")
                 browser.close()
     finally:
         server.shutdown()
