@@ -133,6 +133,82 @@ COMMITTEE_AGGREGATION_LABELS: dict[str, str] = {
 }
 
 
+def _semantic_load_timestamp(entry: dict[str, Any]) -> datetime | None:
+    """Use the persisted creation timestamp, not a last-run date."""
+    try:
+        created = datetime.fromisoformat(entry["created_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return created.replace(tzinfo=UTC) if created.tzinfo is None else created.astimezone(UTC)
+
+
+def _semantic_load_identity(entry: dict[str, Any]) -> int:
+    return -entry["result_id"] if entry.get("method") == "rerank" else entry["query_id"]
+
+
+def _semantic_load_rows(
+    rows: list[dict[str, Any]], search: str | None, method: str, order: str,
+) -> list[dict[str, Any]]:
+    """Filter and sort the unified saved catalog without changing its identities."""
+    needle = (search or "").strip().casefold()
+    selected = [
+        row for row in rows
+        if needle in row["query"].casefold()
+        and (method == "all" or row.get("method", "cosine") == method)
+    ]
+    # Stable tie-breaks in both directions, including equal timestamps or text.
+    selected.sort(key=lambda row: (
+        row["query"].casefold(), row.get("method", "cosine"),
+        abs(_semantic_load_identity(row)),
+    ))
+    if order in {"az", "za"}:
+        selected.sort(key=lambda row: row["query"].casefold(), reverse=order == "za")
+    else:
+        selected.sort(
+            key=lambda row: _semantic_load_timestamp(row) or datetime.min.replace(tzinfo=UTC),
+            reverse=order != "oldest",
+        )
+    return selected
+
+
+def _semantic_load_row(entry: dict[str, Any], *, html):
+    identity = _semantic_load_identity(entry)
+    rerank = identity < 0
+    created = _semantic_load_timestamp(entry)
+    metadata = [
+        html.Span("Reranking" if rerank else "Cosine similarity"),
+        html.Time(
+            created.strftime("%b %d, %Y %H:%M UTC") if created else "Unknown creation date",
+            dateTime=entry.get("created_at") or "",
+            title=entry.get("created_at") or "",
+        ),
+    ]
+    if rerank:
+        model = entry["model_id"]
+        metadata.extend([
+            html.Span(
+                model.rsplit("/", 1)[-1], title=model,
+                className="semantic-load-model",
+                **{"aria-label": model},
+            ),
+            html.Span(
+                f"{entry['scored_count']:,}/{entry['unit_count']:,} evaluated",
+                className="semantic-load-coverage",
+            ),
+        ])
+    return html.Div([
+        html.Div([
+            html.Span(entry["query"], className="semantic-load-query-title"),
+            html.Small(metadata, className="semantic-load-metadata"),
+        ], className="semantic-load-description"),
+        html.Button("Load", id={"type": "semantic-load-query", "index": identity}, n_clicks=0),
+        html.Button(
+            "Delete", id={"type": "semantic-delete-query", "index": identity},
+            n_clicks=0, className="danger-action", title="Delete saved query",
+        ),
+    ], className="saved-filter-set-row semantic-load-row", key=str(identity))
+
+
 def _is_semantic_modal_click(
     trigger: Any, changes: list[dict[str, Any]] | None,
 ) -> bool:
@@ -1267,9 +1343,43 @@ def create_app(
                             html.Div([html.H2("Saved semantic searches"),
                                       html.Button("×", id="semantic-load-close", n_clicks=0, className="modal-close-icon")],
                                      className="modal-header"),
-                            html.Div(id="semantic-load-list"),
+                            html.Div([
+                                html.Div([
+                                    html.Label("Find query", htmlFor="semantic-load-search"),
+                                    dcc.Input(
+                                        id="semantic-load-search", type="search", value="",
+                                        placeholder="Filter by query text…",
+                                    ),
+                                ]),
+                                html.Div([
+                                    html.Label("Method", htmlFor="semantic-load-method"),
+                                    dcc.Dropdown(
+                                        id="semantic-load-method", value="all",
+                                        options=[
+                                            {"label": "All methods", "value": "all"},
+                                            {"label": "Cosine similarity", "value": "cosine"},
+                                            {"label": "Reranking", "value": "rerank"},
+                                        ],
+                                        clearable=False, searchable=False,
+                                    ),
+                                ]),
+                                html.Div([
+                                    html.Label("Sort by", htmlFor="semantic-load-sort"),
+                                    dcc.Dropdown(
+                                        id="semantic-load-sort", value="newest",
+                                        options=[
+                                            {"label": "Newest first", "value": "newest"},
+                                            {"label": "Oldest first", "value": "oldest"},
+                                            {"label": "Alphabetical A–Z", "value": "az"},
+                                            {"label": "Alphabetical Z–A", "value": "za"},
+                                        ],
+                                        clearable=False, searchable=False,
+                                    ),
+                                ]),
+                            ], className="semantic-load-controls"),
+                            html.Div(id="semantic-load-list", className="semantic-load-list"),
                             html.Div(id="semantic-load-status", role="status", className="control-status"),
-                        ], className="modal-card"),
+                        ], className="modal-card semantic-load-card"),
                     ], id="semantic-load-modal", className="modal-overlay", style={"display": "none"}),
                     _rerank_modal(project, html=html, dcc=dcc),
                     dcc.ConfirmDialog(id="semantic-delete-confirm", message="Delete this saved semantic search?"),
@@ -2197,32 +2307,42 @@ def create_app(
         Output("semantic-load-modal", "style"),
         Output("semantic-load-list", "children"),
         Output("semantic-load-status", "children"),
+        Output("semantic-load-search", "value"),
+        Output("semantic-load-method", "value"),
+        Output("semantic-load-sort", "value"),
         Input("semantic-load-open", "n_clicks"),
         Input("semantic-load-close", "n_clicks"),
         Input("semantic-load-refresh", "data"),
+        Input("semantic-load-search", "value"),
+        Input("semantic-load-method", "value"),
+        Input("semantic-load-sort", "value"),
+        State("semantic-load-modal", "style"),
         prevent_initial_call=True,
     )
-    def semantic_load_dialog(_open, _close, _refresh):
-        if callback_context.triggered_id == "semantic-load-close":
-            return {"display": "none"}, no_update, ""
+    def semantic_load_dialog(_open, _close, _refresh, search, method, order, style):
+        triggers = callback_context.triggered_prop_ids
+        if "semantic-load-close.n_clicks" in triggers:
+            return {"display": "none"}, no_update, "", no_update, no_update, no_update
+        opening = "semantic-load-open.n_clicks" in triggers
+        if opening:
+            search, method, order = "", "all", "newest"
+        elif (style or {}).get("display") != "flex":
+            return (no_update,) * 6
+
         cache = project.saved_semantic_searches
         rows = cache.queries() + cache.rerank_results()
-        children = [
-            html.Div([
-                html.Div([
-                    html.Span(entry["query"]),
-                    html.Small(
-                        f"Reranking · {entry['model_id']} · {entry['scored_count']}/{entry['unit_count']} · {entry['created_at']}"
-                        if entry.get("method") == "rerank" else "Cosine similarity",
-                        className="modal-help",
-                    ),
-                ]),
-                html.Button("Load", id={"type": "semantic-load-query", "index": -entry["result_id"] if entry.get("method") == "rerank" else entry["query_id"]}, n_clicks=0),
-                html.Button("Delete", id={"type": "semantic-delete-query", "index": -entry["result_id"] if entry.get("method") == "rerank" else entry["query_id"]}, n_clicks=0,
-                            className="danger-action", title="Delete saved query"),
-            ], className="saved-filter-set-row") for entry in rows
-        ] or [html.P("No saved semantic searches.", className="filter-empty-state")]
-        return {"display": "flex"}, children, ""
+        selected = _semantic_load_rows(rows, search, method or "all", order or "newest")
+        children = [_semantic_load_row(entry, html=html) for entry in selected]
+        if not children:
+            message = "No saved semantic searches." if not rows else "No matching saved searches."
+            children = [html.P(message, className="filter-empty-state")]
+
+        # Filter/sort and delete refresh only update the list. In particular a
+        # delayed list response cannot reopen a closed or successfully loaded modal.
+        if opening:
+            return {"display": "flex"}, children, "", search, method, order
+        status = "" if "semantic-load-refresh.data" in triggers else no_update
+        return no_update, children, status, no_update, no_update, no_update
 
     @app.callback(
         Output("semantic-active-query", "data", allow_duplicate=True),
