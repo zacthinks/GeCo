@@ -562,6 +562,18 @@ def test_saved_semantic_load_dialog_browser(tmp_path, monkeypatch):
                 playwright.expect(status).to_have_text("")
                 assert calls == []
 
+                # Load the custom duplicate first, proving that identity is
+                # not collapsed to the curated model with the same query.
+                _saved_row(page, -custom_rid).get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(modal).to_be_hidden()
+                playwright.expect(status).to_contain_text(custom_model)
+                playwright.expect(status).to_contain_text("2/20")
+                open_dialog()
+                filter_query("")
+                set_control("semantic-load-method", "all")
+                set_control("semantic-load-sort", "newest")
+                order(*newest)
+
                 # Select a particular duplicate query/model through its signed
                 # row; subsequent filter/sort/refresh must preserve this map.
                 _saved_row(page, -main_rid).get_by_role("button", name="Load", exact=True).click()
@@ -591,20 +603,20 @@ def test_saved_semantic_load_dialog_browser(tmp_path, monkeypatch):
                     assert calls == []
 
                 open_dialog()
-                filter_query("alpha")
+                filter_query("[x]")
                 set_control("semantic-load-method", "rerank")
                 set_control("semantic-load-sort", "oldest")
-                order(twins)
+                order((-beta,), twins)
                 active_preserved()
                 confirm_delete(-custom_rid, accept=False)
-                order(twins)
+                order((-beta,), twins)
                 assert cache.find_rerank(shared, custom_model)["result_id"] == custom_rid
                 active_preserved()
                 confirm_delete(-custom_rid, accept=True)
                 # Refresh should keep query/method/sort; otherwise other rows
                 # would reappear, including the same-query cosine entry.
-                order((-main_rid,))
-                playwright.expect(page.locator("#semantic-load-search")).to_have_value("alpha")
+                order((-beta,), (-main_rid,))
+                playwright.expect(page.locator("#semantic-load-search")).to_have_value("[x]")
                 playwright.expect(modal).to_be_visible()
                 assert cache.find_rerank(shared, custom_model) is None
                 assert cache.find_rerank(shared, model)["result_id"] == main_rid
