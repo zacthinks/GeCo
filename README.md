@@ -30,6 +30,8 @@ As you discover patterns and exceptions, develop candidate codes, assign judgmen
 
 ### 2. Develop — teach models what your codes mean
 
+Code and Scale definitions in Develop display Markdown, including headings, lists, emphasis and links, without executing raw HTML.
+
 Develop your codes by combining human coding decisions with **active learning**. For each code, GeCo can train classifiers in different geometries—for example, a lexical representation based on word use and a semantic representation based on meaning. These are computational ways of recognizing the code, learned from examples you have judged yourself.
 
 Instead of labeling cases at random, you can ask GeCo to find informative observations: ones a classifier considers likely to match a code, ones it is uncertain about, or ones on which multiple classifiers disagree. Review those observations, refine your coding decisions, and train again. You can compare classifiers across geometries or combine them in a committee.

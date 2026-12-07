@@ -420,11 +420,21 @@ def _selected_focus_construct_id(
     return value if value in by_id else None
 
 
-def _scale_develop_content(html: Any, scale: dict[str, Any]) -> Any:
+def _construct_definition_markdown(dcc: Any, description: str, fallback: str) -> Any:
+    """Render a construct definition as safe, literal Markdown."""
+    if not description or not description.strip():
+        return fallback
+    return dcc.Markdown(
+        description, dangerously_allow_html=False, link_target="_self",
+        className="memo-markdown",
+    )
+
+
+def _scale_develop_content(dcc: Any, html: Any, scale: dict[str, Any]) -> Any:
     """Show the Scale definition once, alongside the Construct selector."""
     return html.Div([
         html.Strong(scale["name"]),
-        html.Div(scale["description"] or "No description yet."),
+        _construct_definition_markdown(dcc, scale["description"], "No description yet."),
         html.Small(f"Definition version {scale['version_number']}"),
     ], className="code-definition")
 
@@ -4803,7 +4813,7 @@ def create_app(
             no_update if refresh_only else None,
             {"display": "none"}, {},
             {"display": "none"}, {}, {"display": "none"},
-            _scale_develop_content(html, scale), {}, {},
+            _scale_develop_content(dcc, html, scale), {}, {},
         )
 
     @app.callback(
@@ -7760,7 +7770,9 @@ def create_app(
             if row["unit_id"] is not None
         )
         unreviewed = max(0, len(units) - atomic_reviewed)
-        description = code["description"] or "No description has been written yet."
+        description = _construct_definition_markdown(
+            dcc, code["description"], "No description has been written yet.",
+        )
         count_text = (
             f"Positive {counts['positive']:,} · Negative {counts['negative']:,} · "
             f"Unsure {counts['unsure']:,} · Unreviewed {unreviewed:,}"
@@ -11150,7 +11162,7 @@ def _focus_layout(
     if initial_scale is None:
         scale_summary = ""
     else:
-        scale_summary = _scale_develop_content(html, initial_scale)
+        scale_summary = _scale_develop_content(dcc, html, initial_scale)
 
     classifier_specs = [
         row

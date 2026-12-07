@@ -387,3 +387,27 @@ def test_scale_center_uses_continuous_signed_green_plotly_colorbar() -> None:
     assert '"Viridis"' not in scale_overlay
     assert 'model["status"] == "current"' in source
     assert 'trace.name = "Unscored observations"' in source
+
+
+def test_develop_definitions_use_safe_markdown(tmp_path: Path) -> None:
+    dcc = pytest.importorskip("dash.dcc")
+    from geometric_coder.ui.app import create_app
+
+    project = _project(tmp_path)
+    body = "# Heading\n\n- **Evidence**\n- [Link](https://example.org)\n\n<script>alert(1)</script>"
+    code = project.create_code("Formatted Code", body)
+    scale = project.create_scale("Formatted Scale", body)
+    blank_code = project.create_code("Blank Code", "")
+    blank_scale = project.create_scale("Blank Scale", "")
+    app = create_app(project)
+    summary = _callback(app, "focus-code-definition.children")
+    route = _callback(app, "focus-scale-top-summary.children")
+
+    for rendered in (summary(code, 0, 0, "focus")[0], route(scale)[6].children[1]):
+        assert isinstance(rendered, dcc.Markdown)
+        assert rendered.children == body
+        assert rendered.dangerously_allow_html is False
+    assert summary(blank_code, 0, 0, "focus")[0] == "No description has been written yet."
+    assert route(blank_scale)[6].children[1] == "No description yet."
+    assert project.construct(code)["description"] == body
+    assert project.construct(scale)["description"] == body
