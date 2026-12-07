@@ -591,10 +591,16 @@ def test_scale_auto_next_reuses_next_pair_only_after_explicit_save(tmp_path: Pat
     assert "manual" in status
     assert advance(request, "off", scale, session, "focus", corrected)[0] is no_update
     assert advance(request, "next", scale, session, "explore", corrected)[0] is no_update
+    history_before = project.scale_comparisons(scale)
+    assert len(history_before) == 2
+    assert corrected["supersedes_event_id"] == saved["event_id"]
+    assert len(project.scale_comparisons(scale, effective_only=True)) == 1
     next_task, _, _ = advance(request, "next", scale, session, "focus", corrected)
     assert next_task["status"] == "ready"
     assert {next_task["first"], next_task["second"]} != {saved["first"], saved["second"]}
     assert next_task["acquisition"]["strategy"] == "random"
-    assert len(project.scale_comparisons(scale)) == 1
+    assert project.scale_comparisons(scale) == history_before
+    assert len(project.scale_comparisons(scale, effective_only=True)) == 1
     assert advance(request, "next", scale, session, "focus", corrected)[0] is no_update
+    assert project.scale_comparisons(scale) == history_before
     assert project.database.get_session(session)["state"]["scale_comparison_task"] == next_task

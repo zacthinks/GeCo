@@ -193,7 +193,7 @@ def test_warm_recommendations_never_fit_or_load_full_score_vectors(
 def test_dash_training_inbox_routes_success_reuse_and_failure_by_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Exercise the *registered* six-output callback, not just a request helper."""
+    """Exercise the *registered* training callback, including Auto Next isolation."""
     import inspect
 
     from dash import no_update
@@ -223,7 +223,8 @@ def test_dash_training_inbox_routes_success_reuse_and_failure_by_origin(
     # A current model is reused and Apply receives its own saved acknowledgment.
     inbox.enqueue(request("apply"))
     reused = dispatch({"nonce": "apply"}, 0)
-    assert len(reused) == 6
+    assert len(reused) == 7
+    assert reused[6] is no_update
     assert "Apply batch saved" in reused[5]
     assert "current" in reused[5]
     assert reused[1] is no_update
@@ -238,6 +239,7 @@ def test_dash_training_inbox_routes_success_reuse_and_failure_by_origin(
     assert "trained 1 selected classifier" in trained[2]
     assert trained[1] == 1
     assert trained[5] is no_update
+    assert trained[6] is no_update
 
     # Training errors may not erase a saved Code Center decision, nor claim
     # a successful model refresh. The origin-specific feedback remains visible.
@@ -251,6 +253,7 @@ def test_dash_training_inbox_routes_success_reuse_and_failure_by_origin(
     assert "simulated fitter failure" in failed[3]
     assert failed[1] is no_update
     assert failed[5] is no_update
+    assert failed[6] is no_update
 
 
 def test_develop_summary_tab_return_skips_expensive_hidden_refreshes(
