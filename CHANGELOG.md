@@ -6,7 +6,32 @@ Notable user-facing changes to GeCo are recorded here. GeCo follows pre-1.0 vers
 
 No changes recorded after this release candidate.
 
-## [0.16.0] - Unreleased (preparing)
+## [0.17.0] - Unreleased (preparing)
+
+### Added
+
+- **Semantic reranking** (#104, #106): local query–document CrossEncoder scoring, sampled or full-corpus evaluation, native relevance scores, explicit unscored observations, saved results and immutable model/runtime provenance. Cosine search remains geometry-dependent.
+- **Working progress and cooperative Abort** (#103, #105, #106): operation-specific actual progress or stage labels, correlated admission and cancellation, and atomic final-publication arbitration for supported operations. Progress-only operations retain their existing independent durable effects.
+- **Semantic search interface** (#106): filterable and sortable saved-search table with method badges, expandable queries, scoped Load/Delete, and synchronized compact and expanded multiline query editors.
+- **Readable server handles** (#107): notebook display shows URL, resolved execution device and lifecycle status.
+- **Frozen geometry export** (#108): versioned retained lexical, SVD and supported revision-pinned encoder replay, plus opaque external geometry descriptors; no refitting or silently substituted historical model revisions.
+
+### Changed and fixed
+
+- Guard against superseded cosine calculations, stale operation responses, incomplete publication and accidental duplicate submissions; retain previous valid scientific results on accepted cancellation before publication.
+- Require Sentence Transformers >=5.6.0 and Transformers >=4.51 for reranker support. Model downloads and heavyweight inference checks remain opt-in for development validation.
+
+### Compatibility and limits
+
+- Schema 22 upgrades transactionally to schema 23, retaining cosine query IDs, score vectors and ranges. Back up projects before opening with the new version; older GeCo cannot open schema 23.
+- Native calls cannot be forcibly interrupted. Provider-backed geometry creation and training remain progress-only. Reranking is exploratory relevance, not a coding judgment or calibrated probability.
+- Historical encoders lacking verified immutable revision provenance cannot be exported for exact frozen replay. Existing ordinary use remains supported.
+
+### Release notes
+
+- Tag only after the release-preparation PR merges and its checks pass. The release workflow verifies version metadata, tests, builds and checks a clean wheel installation.
+
+## [0.16.0] - 2026-12-01
 
 ### Added
 
