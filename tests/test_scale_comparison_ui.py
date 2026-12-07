@@ -56,12 +56,13 @@ def _manage(
     task: dict | None = None, rows: list | None = None, selection: list | None = None,
     history: list | None = None, history_selection: list | None = None,
     repeat_ack: list | None = None, reviewer: str | None = None,
-    focal: int | None = None,
+    focal: int | None = None, auto_next: str = "off", workspace: str = "focus",
 ):
     return _invoke(
         callback, trigger, scale, session, *([0] * 11),
         rows or [], selection or [], task, reviewer, repeat_ack or [],
         history or [], history_selection or [], focal,
+        auto_next=auto_next, workspace=workspace,
     )
 
 
@@ -573,20 +574,27 @@ def test_scale_auto_next_reuses_next_pair_only_after_explicit_save(tmp_path: Pat
     session = int(project.sessions()[0]["session_id"])
     app = create_app(project)
     manage = _callback(app, "manage_scale_comparison")
-    finish = _callback(app, "finish_saved_scale_comparison")
+    finish = _callback(app, "train_after_saved_scale_comparison")
+    advance = _callback(app, "auto_next_scale_pair")
     task, _, _ = _manage(manage, "focus-construct-dropdown", scale=scale, session=session)
     saved, message, _ = _manage(manage, "scale-judge-first", scale=scale, session=session, task=task)
-    off = finish(message, saved, scale, [], None, [], "off", "focus", session)
-    assert off[1] is no_update
-    noop, _, _ = _manage(manage, "scale-judge-first", scale=scale, session=session, task=saved)
+    assert finish(message, saved, scale, [], None)[1] is no_update
+    noop, _, _ = _manage(manage, "scale-judge-first", scale=scale, session=session, task=saved, auto_next="next")
     assert noop is no_update
-    assert finish("Selection cleared.", saved, scale, [], None, [], "next", "focus", session)[1] is no_update
-    assert finish(message, saved, scale, [], None, [], "next", "explore", session)[1] is no_update
-    advanced = finish(message, saved, scale, [], None, [], "next", "focus", session)
-    next_task = advanced[1]
+    corrected, message, _ = _manage(
+        manage, "scale-judge-second", scale=scale, session=session, task=saved, auto_next="next",
+    )
+    assert corrected["auto_next_requested"] is True
+    assert "auto_next_requested" not in project.database.get_session(session)["state"]["scale_comparison_task"]
+    assert finish("Selection cleared.", corrected, scale, [], None)[1] is no_update
+    status, request, _ = finish(message, corrected, scale, [], None)
+    assert "manual" in status
+    assert advance(request, "off", scale, session, "focus", corrected)[0] is no_update
+    assert advance(request, "next", scale, session, "explore", corrected)[0] is no_update
+    next_task, _, _ = advance(request, "next", scale, session, "focus", corrected)
     assert next_task["status"] == "ready"
     assert {next_task["first"], next_task["second"]} != {saved["first"], saved["second"]}
     assert next_task["acquisition"]["strategy"] == "random"
     assert len(project.scale_comparisons(scale)) == 1
-    assert finish(message, saved, scale, [], None, [], "next", "focus", session)[1] is no_update
+    assert advance(request, "next", scale, session, "focus", corrected)[0] is no_update
     assert project.database.get_session(session)["state"]["scale_comparison_task"] == next_task

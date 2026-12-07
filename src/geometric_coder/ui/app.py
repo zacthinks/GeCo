@@ -1193,6 +1193,7 @@ def create_app(
                 ),
                 dcc.Store(id="focus-recommendation-store", data={}),
                 dcc.Store(id="scale-task-store", data=None),
+                dcc.Store(id="scale-auto-next-request-store", data=None),
                 dcc.Store(id="focus-refresh-store", data=0),
                 dcc.Store(id="focus-model-refresh-store", data=0),
                 # A stored code/evidence event separates quick annotation writes
@@ -7613,6 +7614,11 @@ def create_app(
         ):
             return no_update, no_update, no_update, no_update
         try:
+            effective = project.current_annotation(
+                observation_id=int(request["observation_id"]), code_id=int(code_id),
+            )
+            if not effective or effective["annotation_event_id"] != request["event_id"]:
+                return no_update, no_update, no_update, no_update
             result = focus_recommend(
                 0, 0, 0, 0, 0, 0, source, code_id, session_id,
                 classifier_id, committee_id, focal_id, history,
@@ -7848,7 +7854,8 @@ def create_app(
             recommendation_source, auto_next_choice,
         ) != "off":
             advance = {
-                "event_id": int(_event_id), "strategy": auto_next_choice,
+                "event_id": int(_event_id), "observation_id": int(observation_id),
+                "strategy": auto_next_choice,
                 "source": recommendation_source, "code_id": code_id,
                 "session_id": session_id, "classifier_id": active_classifier_spec_id,
                 "committee_id": committee_id, "focal_id": focal_unit_id,

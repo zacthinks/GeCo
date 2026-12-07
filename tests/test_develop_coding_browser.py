@@ -100,7 +100,7 @@ def test_develop_coding_browser(tmp_path):
                 )
 
                 page.get_by_text("Constructs", exact=True).first.click()
-                page.locator("#code-center-table").get_by_text("Browser Code", exact=True).click()
+                page.locator("#code-center-table tr").filter(has_text="Browser Code").locator('input[type="radio"]').check()
                 shown("#code-center-judgment-filter", "Present")
                 select("#code-center-judgment-filter", "Absent")
                 page.wait_for_function("() => document.querySelector('#code-center-units-table')?.innerText.includes('observation')")
