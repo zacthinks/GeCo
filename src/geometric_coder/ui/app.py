@@ -7262,7 +7262,7 @@ def create_app(
             f"{counts['not_trained']} not trained"
         )
         detail = (
-            " · No separate committee training needed"
+            " · Fixed aggregation; Train refreshes member classifiers"
             if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS
             else " · Learned stacking"
         )
@@ -7393,9 +7393,7 @@ def create_app(
         del refresh
         if committee_id is None:
             return {"display": "none"}, True
-        committee = project.database.get_classifier_committee(int(committee_id))
-        trainable = str(committee["aggregation"]) in TRAINABLE_COMMITTEE_AGGREGATIONS
-        return ({} if trainable else {"display": "none"}), not trainable
+        return {}, False
 
     @working_callback(app,
         Output("focus-committee-train-status", "children"),
@@ -7421,14 +7419,21 @@ def create_app(
                 fit = project.train_classifier_committee(
                     code_id=int(code_id), committee_id=int(committee_id),
                     tune="tune" in set(tune_values or []),
+                    tune_members="tune" in set(tune_values or []),
+                    folds=_read_ui_settings(project.project_dir)["cv_folds"],
                     **progress_kwargs(operation),
                 )
-        except (KeyError, ValueError, WorkingBusy) as error:
+        except WorkingBusy as error:
             return str(error), int(refresh or 0)
-        return (
-            f"Trained learned committee aggregation #{int(fit['committee_fit_id'])}.",
-            int(refresh or 0) + 1,
+        except (KeyError, ValueError) as error:
+            # Earlier member fits can have committed before a later failure.
+            return str(error), int(refresh or 0) + 1
+        message = (
+            "Committee members are current. Fixed aggregation needs no separate fit."
+            if fit["committee_fit_id"] is None
+            else f"Committee members are current; learned aggregation #{int(fit['committee_fit_id'])} is ready."
         )
+        return message, int(refresh or 0) + 1
 
     @app.callback(
         Output("focus-disagreement", "style"),
@@ -8527,35 +8532,56 @@ def create_app(
         if code_id is None:
             return [], None
         status_rows = project.classifier_status(code_id=int(code_id))["classifiers"]
-        options = [
-            {
-                "label": (
-                    f"Classifier: {row['name']} · "
-                    f"{str(row['status']).replace('_', ' ')}"
-                ),
+        options = []
+        rows_by_id = {int(row["classifier_spec_id"]): row for row in status_rows}
+        for row in status_rows:
+            status = str(row["status"]).replace("_", " ")
+            fit_id = row["classifier_fit_id"]
+            if fit_id is not None:
+                fit = project.database.get_classifier_fit(int(fit_id))
+                if fit["score_kind"] != "probability":
+                    status += " · unavailable: probability output required"
+                elif project.database.has_missing_atomic_classifier_predictions(int(fit_id)):
+                    status += " · unavailable: missing scores"
+            options.append({
+                "label": f"Classifier: {row['name']} · {status}",
                 "value": f"classifier:{int(row['classifier_spec_id'])}",
-            }
-            for row in status_rows
-            if row["classifier_fit_id"] is not None
-        ]
+            })
         for committee in project.classifier_committees(int(code_id)):
             committee_status = project.classifier_committee_status(
                 code_id=int(code_id), committee_id=int(committee["committee_id"])
             )
-            # Project readiness distinguishes incompatible probability members
-            # from stale but usable retained learned fits.
-            status = committee_status["status"]
-            if status in {"current", "stale"}:
-                stale = status == "stale"
-                options.append(
-                    {
-                        "label": (
-                            f"Committee: {committee['name']}"
-                            + (" · stale" if stale else "")
-                        ),
-                        "value": f"committee:{int(committee['committee_id'])}",
-                    }
-                )
+            status = str(committee_status["status"]).replace("_", " ")
+            if committee["aggregation"] in TRAINABLE_COMMITTEE_AGGREGATIONS:
+                fit = committee_status["latest_fit"]
+                if fit is not None and committee_status["status"] == "not_trained":
+                    status += " · unavailable: incompatible retained fit"
+                elif fit is not None and project.database.has_missing_atomic_classifier_committee_predictions(
+                    int(fit["committee_fit_id"])
+                ):
+                    status += " · unavailable: missing scores"
+            else:
+                members = [rows_by_id[int(member["classifier_spec_id"])]
+                           for member in committee["members"]]
+                missing = [row["name"] for row in members if row["classifier_fit_id"] is None]
+                incompatible = committee_status["nonprobability_members"]
+                incomplete = [
+                    row["name"] for row in members
+                    if row["classifier_fit_id"] is not None
+                    and project.database.has_missing_atomic_classifier_predictions(
+                        int(row["classifier_fit_id"])
+                    )
+                ]
+                if missing:
+                    status += " · train: " + ", ".join(missing)
+                if incompatible:
+                    status += " · unavailable: probability output required for " + ", ".join(incompatible)
+                if incomplete:
+                    status += " · missing scores: " + ", ".join(incomplete)
+            options.append({
+                "label": f"Committee: {committee['name']} · {status}",
+                "value": f"committee:{int(committee['committee_id'])}",
+            })
         valid = {str(option["value"]) for option in options}
         value = (
             str(current_value)
@@ -12007,10 +12033,10 @@ def _apply_layout(
                         options=[],
                         value=None,
                         clearable=False,
-                        placeholder="Train a classifier in Develop first",
+                        placeholder="Select a classifier or committee",
                     ),
                     html.Div(
-                        "Apply uses the newest explicitly trained fit. Stale fits remain usable and are identified in Develop.",
+                        "Apply never trains predictors. Stale retained probability fits can generate drafts, but may not reflect your latest judgments or configuration. Train in Develop to refresh unavailable or stale fits.",
                         className="focus-help",
                     ),
                     html.Div(

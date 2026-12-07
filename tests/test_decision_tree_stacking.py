@@ -325,7 +325,7 @@ def test_legacy_oof_logistic_snapshot_without_new_metadata_reuses_fit(tmp_path, 
     assert _train(project, code, committee, tune=True)["committee_fit_id"] == fit["committee_fit_id"]
 
 
-def test_actual_committee_callbacks_create_configure_train_and_tune(tmp_path):
+def test_actual_committee_callbacks_create_configure_train_and_tune(tmp_path, monkeypatch):
     from dash._callback_context import context_value
     from dash._utils import AttributeDict
 
@@ -365,15 +365,26 @@ def test_actual_committee_callbacks_create_configure_train_and_tune(tmp_path):
     assert configure(cid, 1) == ({}, False)
     assert configure(None, 1) == ({"display": "none"}, True)
     assert _status(project, code, cid) == "not_trained"
+    member_calls = []
+    original_train = project.train_classifier
+
+    def record_member(**kwargs):
+        member_calls.append(kwargs)
+        return original_train(**kwargs)
+
+    monkeypatch.setattr(project, "train_classifier", record_member)
     message, refresh = train(1, code, cid, 0, [])
-    assert "Trained learned committee" in message
     assert refresh == 1
+    assert member_calls == []
     first = project.database.latest_classifier_committee_fit(committee_id=cid, code_id=code)
+    assert message == f"Committee members are current; learned aggregation #{first['committee_fit_id']} is ready."
     assert _tree_selection(first)["selection"]["method"] == "fixed"
     assert _status(project, code, cid) == "current"
     message, refresh = train(2, code, cid, refresh, ["tune"])
-    assert "Trained learned committee" in message
     assert refresh == 2
+    assert [call["classifier_spec_id"] for call in member_calls] == list(specs)
+    assert all(call["tune"] and call["retune_current"] for call in member_calls)
     second = project.database.latest_classifier_committee_fit(committee_id=cid, code_id=code)
+    assert message == f"Committee members are current; learned aggregation #{second['committee_fit_id']} is ready."
     assert second["committee_fit_id"] != first["committee_fit_id"]
     assert _tree_selection(second)["selection"]["method"] == "oof_matrix_cv"

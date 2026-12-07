@@ -4141,36 +4141,68 @@ class GeometricCoder:
     def train_classifier_committee(
         self, *, code_id: int, committee_id: int, tune: bool = False,
         retune_current: bool = True,
+        tune_members: bool = False,
+        folds: int = 5,
         progress: Any = None,
     ) -> dict[str, Any]:
-        """Fit a trainable committee using held-out member probabilities.
+        """Train selected members, then fit a learned aggregation if needed.
 
-        Freshness is checked before loading any member prediction vectors.  A current
-        learned committee therefore returns through a metadata-only path; member score
-        matrices are materialized only when the stacker genuinely needs refitting.
+        Ordinary training reuses current member fits. The existing tune
+        argument selects aggregation hyperparameters; tune_members explicitly
+        opts into member tuning as well. Post-save callers pass
+        retune_current=False. Fixed committees return member fit IDs without
+        inventing an aggregator fit.
         """
         committee = self.database.get_classifier_committee(int(committee_id))
-        if int(committee["code_id"]) != int(code_id):
-            raise ValueError("The selected committee belongs to another code.")
+        if int(committee["code_id"]) != int(code_id) or committee["status"] != "active":
+            raise ValueError("Select an active committee belonging to this code.")
         aggregation = str(committee["aggregation"])
-        if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS:
-            raise ValueError("This committee aggregation does not require training.")
 
         if progress is not None:
             progress("Checking committee member fits")
         states, _ = self._committee_member_states(code_id=int(code_id), committee=committee)
+        # Validate definitions before committing any member refresh.
+        annotations = self.database.current_annotations(int(code_id))
+        for state in states:
+            spec = state["spec"]
+            name = state["classifier_name"]
+            if int(spec["code_id"]) != int(code_id) or spec["status"] != "active":
+                raise ValueError(f"Committee member {name} must be active and belong to this code.")
+            if spec["algorithm"] in {"linear_svm", "rbf_svm"} and not spec["hyperparameters"].get("probability", True):
+                raise ValueError(f"Committee member {name} requires probability-output configuration.")
+            if state["scientifically_stale"] or (tune_members and retune_current):
+                labeled = self._geometry_training_labels(
+                    int(code_id), annotations, int(spec["geometry_id"])
+                )
+                if {row["value"] for row in labeled} != {"positive", "negative"}:
+                    raise ValueError(f"Committee member {name} needs both Present and Absent evidence.")
+
         member_fits: list[dict[str, Any]] = []
+        pending = list(dict.fromkeys(
+            int(state["spec"]["classifier_spec_id"]) for state in states
+            if state["scientifically_stale"] or (tune_members and retune_current)
+        ))
+        for index, spec_id in enumerate(pending, 1):
+            name = self.database.get_classifier_spec(spec_id)["name"]
+
+            def report_member(stage, prefix=f"Member {index} of {len(pending)}: {name}"):
+                progress(f"{prefix}: {stage}")
+
+            try:
+                self.train_classifier(
+                    code_id=int(code_id), classifier_spec_id=spec_id,
+                    tune=tune_members, retune_current=bool(tune_members and retune_current),
+                    folds=folds,
+                    **({"progress": report_member} if progress is not None else {}),
+                )
+            except (KeyError, ValueError) as error:
+                raise ValueError(f"Committee member {name}: {error}") from error
+
+        states, _ = self._committee_member_states(code_id=int(code_id), committee=committee)
         for state in states:
             fit = state["fit"]
-            if fit is None:
-                raise ValueError(
-                    f"Train {state['classifier_name']} before training this committee."
-                )
-            if state["scientifically_stale"]:
-                raise ValueError(
-                    f"Refresh stale committee member {state['classifier_name']} "
-                    "before training this committee."
-                )
+            if fit is None or state["scientifically_stale"]:
+                raise ValueError(f"Committee member {state['classifier_name']} is not current.")
             member_fits.append(fit)
         self._require_probability_members(member_fits)
         # Missing scores alone do not invalidate a fitted scientific procedure.
@@ -4178,6 +4210,13 @@ class GeometricCoder:
             progress("Extending member predictions")
         for fit in member_fits:
             self._extend_classifier_fit_predictions(fit, **({"progress": progress} if progress is not None else {}))
+
+        if aggregation in FIXED_COMMITTEE_AGGREGATIONS:
+            return {
+                "committee_id": int(committee_id), "committee_fit_id": None,
+                "aggregation": aggregation,
+                "member_fit_ids": [int(fit["classifier_fit_id"]) for fit in member_fits],
+            }
 
         member_fit_ids = [int(fit["classifier_fit_id"]) for fit in member_fits]
         snapshot = self._committee_training_snapshot(
@@ -5711,12 +5750,17 @@ class GeometricCoder:
             )
         committee_fit_id: int | None = None
         if source_kind == "classifier":
+            spec = self.database.get_classifier_spec(int(source_id))
+            if int(spec["code_id"]) != int(code_id) or spec["status"] != "active":
+                raise ValueError("Select an active classifier belonging to this code.")
             result = self._latest_classifier_scores(
                 code_id=int(code_id), classifier_spec_id=int(source_id)
             )
             if result is None:
                 spec = self.database.get_classifier_spec(int(source_id))
                 raise ValueError(f"Train {spec['name']} before generating proposals.")
+            if result["fit"]["score_kind"] != "probability":
+                raise ValueError(f"Apply requires probability-output scores. Train {spec['name']} with probability output enabled.")
             results = {str(result["classifier_name"]): result}
             aggregation = "mean"
             probabilities = aggregate_probabilities(
@@ -5728,8 +5772,8 @@ class GeometricCoder:
             ]
         else:
             committee = self.database.get_classifier_committee(int(source_id))
-            if int(committee["code_id"]) != int(code_id):
-                raise ValueError("The selected committee belongs to another code.")
+            if int(committee["code_id"]) != int(code_id) or committee["status"] != "active":
+                raise ValueError("Select an active committee belonging to this code.")
             aggregation = str(committee["aggregation"])
             if aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS:
                 learned = self._latest_trainable_committee_scores(
