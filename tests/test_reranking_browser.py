@@ -498,13 +498,27 @@ def test_saved_semantic_load_dialog_browser(tmp_path, monkeypatch):
 
                 open_dialog()
                 first_order = order(*newest)
+                table = listing.get_by_role("table", name="Saved semantic searches")
+                playwright.expect(table.get_by_role("columnheader")).to_have_text(
+                    ["Query", "Search method", "Created (UTC)", "Actions"]
+                )
+                playwright.expect(table.locator("tbody > tr")).to_have_count(6)
+                assert table.locator("thead th").first.evaluate(
+                    "e => getComputedStyle(e).position"
+                ) == "sticky"
                 for signed_id, method in [
                     (shared_cosine, "Cosine similarity"), (zulu, "Cosine similarity"),
                     (-main_rid, "Reranking"), (-custom_rid, "Reranking"),
                     (-beta, "Reranking"), (-middle, "Reranking"),
                 ]:
                     row = _saved_row(page, signed_id)
-                    playwright.expect(row).to_contain_text(method)
+                    badge = row.locator(".semantic-load-method-badge")
+                    playwright.expect(badge).to_have_text(method)
+                    playwright.expect(badge).to_have_class(
+                        "semantic-load-method-badge " + ("rerank" if signed_id < 0 else "cosine")
+                    )
+                    playwright.expect(row.locator("td")).to_have_count(4)
+                    playwright.expect(row.locator("td:nth-child(2)")).to_have_text(method)
                     playwright.expect(row).to_contain_text("2026")
                     assert "T12:34:56" not in row.inner_text()
                     # Load and Delete must carry the same signed identity.
@@ -525,7 +539,33 @@ def test_saved_semantic_load_dialog_browser(tmp_path, monkeypatch):
                             .filter(Boolean).join('\\n')"""
                     )
                     assert identifier in accessible
-                playwright.expect(_saved_row(page, -middle)).to_contain_text(long_query)
+                long_row = _saved_row(page, -middle)
+                title = long_row.locator(".semantic-load-query-title")
+                details = long_row.locator("details")
+                playwright.expect(title).to_have_text(long_query)
+                playwright.expect(title).to_have_attribute("title", long_query)
+                short_details = _saved_row(page, zulu).locator("details")
+                playwright.expect(short_details).to_have_attribute("data-query-fits", "true")
+                playwright.expect(short_details.get_by_text("Show full query")).to_be_hidden()
+                playwright.expect(details).to_have_attribute("data-query-fits", "false")
+                assert not details.evaluate("e => e.open")
+                clipped_height = title.evaluate("e => e.clientHeight")
+                assert title.evaluate("e => e.scrollHeight > e.clientHeight + 1")
+                details.get_by_text("Show full query").click()
+                playwright.expect(details.get_by_text("Show less")).to_be_visible()
+                assert details.evaluate("e => e.open")
+                assert title.evaluate("e => e.clientHeight") > clipped_height
+                assert title.evaluate("e => e.scrollHeight <= e.clientHeight + 1")
+                assert listing.evaluate("e => e.scrollWidth <= e.clientWidth + 2")
+                details.get_by_text("Show less").click()
+                playwright.expect(details.get_by_text("Show full query")).to_be_visible()
+                assert not details.evaluate("e => e.open")
+                assert title.evaluate("e => e.clientHeight") == clipped_height
+                assert order(*newest) == first_order
+                assert (cache.queries(), cache.rerank_results()) == initial_catalog
+                playwright.expect(modal).to_be_visible()
+                playwright.expect(status).to_have_text("")
+                assert calls == []
                 assert listing.evaluate("e => e.scrollWidth <= e.clientWidth + 2")
 
                 set_control("semantic-load-sort", "oldest")
@@ -679,5 +719,242 @@ def test_saved_semantic_load_dialog_browser(tmp_path, monkeypatch):
                 assert calls == []
                 playwright.expect(modal).to_be_visible()
                 close_dialog()
+            finally:
+                browser.close()
+
+
+
+def test_expanded_semantic_query_editor_browser(tmp_path, monkeypatch):
+    """One synchronized draft, with execution only through explicit Search."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    from geometric_coder import CountGeometry, GeometricCoder, reranking
+    from geometric_coder.ui.app import create_app
+    from geometric_coder.ui.server import GeCoServer
+
+    project = GeometricCoder.create(
+        project_dir=tmp_path / "expanded-query.geco",
+        data=pd.DataFrame({"id": list(range(20)), "text": [f"word {i}" for i in range(20)]}),
+        keys=["id"], text="text", metadata=[],
+        geometries={"lexical": CountGeometry(lemmatize=False, weighting="tfidf")},
+    )
+    cache = project.saved_semantic_searches
+    gid = int(project.database.get_geometry_by_name("lexical")["geometry_id"])
+    model = reranking.RERANK_MODELS[0][0]
+    saved_query = "saved first line\nsaved second line"
+    compact_query = "compact first line\ncompact second line"
+    expanded_query = "expanded first line\nexpanded second line"
+    rerank_query = "rerank first line\nrerank second line"
+    vectors = np.linspace(0., 1., 20)
+    saved_id = cache.store(saved_query, gid, vectors)
+    cache.store(compact_query, gid, vectors)
+    cache.store(expanded_query, gid, vectors)
+    initial_catalog = cache.queries()
+    cosine_calls = []
+    model_loads = []
+    scored_pairs = []
+
+    def unexpected_cosine(*args, **kwargs):
+        cosine_calls.append((args, kwargs))
+        raise AssertionError("All cosine submissions in this fixture are cache hits")
+
+    class Scorer:
+        def predict(self, pairs, **kwargs):
+            scored_pairs.extend(pairs)
+            return np.array([float(text.split()[-1]) for _, text in pairs])
+
+    def load_model(*args, **kwargs):
+        model_loads.append((args, kwargs))
+        return Scorer(), "a" * 40
+
+    monkeypatch.setattr(project, "semantic_search", unexpected_cosine)
+    monkeypatch.setattr(reranking, "_load_model", load_model)
+    app = create_app(project, device="cpu")
+    with GeCoServer(app, host="127.0.0.1", port=0).start() as server:
+        with playwright.sync_playwright() as runner:
+            browser = runner.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.set_default_timeout(15000)
+            # Count actual server submission requests, not only cache writes:
+            # a duplicate cache-hit submission could otherwise go unnoticed.
+            submissions = []
+
+            def is_submission(request):
+                if "/_dash-update-component" not in request.url or request.method != "POST":
+                    return False
+                payload = request.post_data_json or {}
+                return "rerank-submitted-query.data" in payload.get("output", "")
+
+            def record_submission(request):
+                if is_submission(request):
+                    submissions.append(request.post_data_json)
+
+            page.on("request", record_submission)
+            try:
+                page.goto(server.url)
+                compact = page.locator("#semantic-query")
+                expanded = page.locator("#semantic-expanded-query")
+                compact_option = page.locator("#semantic-rerank-option input")
+                expanded_option = page.locator("#semantic-expanded-rerank-option input")
+                modal = page.locator("#semantic-expanded-modal")
+                expand = page.locator("#semantic-expand-open")
+                config = page.locator("#rerank-modal")
+                status = page.locator("#semantic-search-status")
+                row = page.locator(".semantic-query-row")
+                compact.wait_for(state="visible")
+                initial_height = row.bounding_box()["height"]
+                initial_editor_height = compact.bounding_box()["height"]
+
+                def same_draft(query, rerank):
+                    playwright.expect(compact).to_have_value(query)
+                    playwright.expect(expanded).to_have_value(query)
+                    for option in (compact_option, expanded_option):
+                        if rerank:
+                            playwright.expect(option).to_be_checked()
+                        else:
+                            playwright.expect(option).not_to_be_checked()
+
+                def idle_draft():
+                    assert submissions == []
+                    assert cosine_calls == model_loads == scored_pairs == []
+                    assert cache.queries() == initial_catalog
+                    assert cache.rerank_results() == []
+                    playwright.expect(config).to_be_hidden()
+                    playwright.expect(status).to_have_text("")
+
+                def open_editor(query, rerank):
+                    expand.click()
+                    playwright.expect(modal).to_be_visible()
+                    same_draft(query, rerank)
+                    playwright.expect(expanded).to_be_focused()
+
+                def close_editor(query, rerank):
+                    page.locator("#semantic-expanded-close").click()
+                    playwright.expect(modal).to_be_hidden()
+                    same_draft(query, rerank)
+                    playwright.expect(expand).to_be_focused()
+
+                def submit(action, expected_count, editor_id):
+                    with page.expect_response(lambda r: is_submission(r.request)) as response:
+                        action()
+                    assert response.value.ok
+                    response.value.finished()
+                    assert len(submissions) == expected_count
+                    assert editor_id + ".n_clicks" in submissions[-1]["changedPropIds"]
+
+                def cosine_active(query):
+                    playwright.expect(modal).to_be_hidden()
+                    playwright.expect(config).to_be_hidden()
+                    playwright.expect(page.locator("#semantic-range-wrap")).to_be_visible()
+                    playwright.expect(page.locator("#nav-most-similar")).to_have_text("Most similar")
+                    playwright.expect(page.locator("#nav-clear-colors")).to_be_visible()
+                    page.wait_for_function("!gecoWorking.busy")
+                    assert cache.find(query, gid)["scores"] == vectors.tolist()
+                    assert cosine_calls == model_loads == scored_pairs == []
+                    same_draft(query, False)
+
+                # Compact typing and checkbox changes update the hidden editor
+                # without changing the active search or opening any dialog.
+                compact.fill("compact first line")
+                compact_option.check()
+                same_draft("compact first line", True)
+                playwright.expect(modal).to_be_hidden()
+                open_editor("compact first line", True)
+                expanded.press("End")
+                expanded.press("Enter")
+                expanded.press_sequentially("compact second line")
+                same_draft(compact_query, True)
+                expanded_option.uncheck()
+                same_draft(compact_query, False)
+                playwright.expect(modal).to_be_visible()
+                idle_draft()
+                close_editor(compact_query, False)
+                assert abs(row.bounding_box()["height"] - initial_height) <= 1
+                assert abs(compact.bounding_box()["height"] - initial_editor_height) <= 1
+                assert compact.evaluate("e => e.scrollHeight > e.clientHeight")
+                idle_draft()
+                open_editor(compact_query, False)
+                close_editor(compact_query, False)
+                idle_draft()
+
+                # Real compact Enter must submit once, without inserting a
+                # newline; repeated/composing keydowns must not submit.
+                compact.focus()
+                compact.dispatch_event("keydown", {"key": "Enter", "repeat": True})
+                compact.dispatch_event("keydown", {"key": "Enter", "isComposing": True})
+                same_draft(compact_query, False)
+                idle_draft()
+                submit(lambda: compact.press("Enter"), 1, "semantic-search-button")
+                cosine_active(compact_query)
+
+                # Immediate Search after a multiline edit uses the initiating
+                # expanded editor's current value, not a delayed mirror.
+                open_editor(compact_query, False)
+                expanded.fill(expanded_query)
+                submit(lambda: page.locator("#semantic-expanded-search").click(),
+                       2, "semantic-expanded-search")
+                cosine_active(expanded_query)
+                assert len(submissions) == 2
+
+                # A subsequent compact button submission uses the edited value
+                # and checkbox, and opens the ordinary rerank configuration.
+                compact.fill("compact rerank draft")
+                compact_option.check()
+                submit(lambda: page.locator("#semantic-search-button").click(),
+                       3, "semantic-search-button")
+                playwright.expect(config).to_be_visible()
+                playwright.expect(page.locator("#rerank-query-preview")).to_have_text(
+                    "compact rerank draft"
+                )
+                playwright.expect(modal).to_be_hidden()
+                assert model_loads == scored_pairs == []
+                page.locator("#rerank-cancel").click()
+                playwright.expect(config).to_be_hidden()
+                open_editor("compact rerank draft", True)
+                expanded.fill(rerank_query)
+                submit(lambda: page.locator("#semantic-expanded-search").click(),
+                       4, "semantic-expanded-search")
+                playwright.expect(modal).to_be_hidden()
+                playwright.expect(config).to_be_visible()
+                playwright.expect(page.locator("#rerank-query-preview")).to_have_text(rerank_query)
+                same_draft(rerank_query, True)
+                assert model_loads == scored_pairs == []
+                assert cache.rerank_results() == []
+                page.locator("#rerank-all input").check()
+                page.locator("#rerank-run").click()
+                playwright.expect(config).to_be_hidden()
+                playwright.expect(status).to_contain_text("20/20")
+                page.wait_for_function("!gecoWorking.busy")
+                saved = cache.find_rerank(rerank_query, model)
+                assert saved is not None
+                assert saved["scores"] == [float(i) for i in range(20)]
+                assert len(model_loads) == 1
+                assert len(scored_pairs) == 20
+                assert all(query == rerank_query for query, _ in scored_pairs)
+                assert len(submissions) == 4
+                assert cosine_calls == []
+
+                # Saved Load and Clear colors are external compact value
+                # changes. Neither may reopen the expanded editor or submit.
+                page.locator("#semantic-load-open").click()
+                _saved_row(page, saved_id).get_by_role("button", name="Load", exact=True).click()
+                playwright.expect(page.locator("#semantic-load-modal")).to_be_hidden()
+                same_draft(saved_query, True)
+                playwright.expect(page.locator("#nav-most-similar")).to_have_text("Most similar")
+                playwright.expect(modal).to_be_hidden()
+                open_editor(saved_query, True)
+                close_editor(saved_query, True)
+                page.locator("#nav-clear-colors").click()
+                same_draft("", True)
+                playwright.expect(modal).to_be_hidden()
+                playwright.expect(page.locator("#semantic-range-wrap")).to_be_hidden()
+                playwright.expect(status).to_have_text("")
+                open_editor("", True)
+                expanded_option.uncheck()
+                close_editor("", False)
+                assert len(submissions) == 4
+                assert len(model_loads) == 1
+                assert len(scored_pairs) == 20
+                assert cache.find_rerank(rerank_query, model) == saved
+                assert cosine_calls == []
             finally:
                 browser.close()
