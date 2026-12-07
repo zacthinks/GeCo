@@ -478,6 +478,7 @@ def test_code_auto_next_only_after_saved_judgment_and_training(tmp_path: Path, m
     )
     code = project.create_code("Code")
     session = int(project.sessions()[0]["session_id"])
+    project.ensure_default_classifier_specs(code_id=code)
     classifier = int(project.classifier_specs(code_id=code)[0]["classifier_spec_id"])
     units = [int(row["unit_id"]) for row in project.units()]
     app = create_app(project)

@@ -26,6 +26,7 @@ def test_develop_coding_browser(tmp_path):
         geometries={"lexical": CountGeometry(lemmatize=False, weighting="tfidf")},
     )
     code = project.create_code("Browser Code", "# Code heading\n\n- **Code evidence**")
+    project.ensure_default_classifier_specs(code_id=code)
     scale = project.create_scale("Browser Scale", "# Scale heading\n\n- **Scale evidence**")
     session = int(project.sessions()[0]["session_id"])
     project.patch_session_state(session, {
@@ -46,7 +47,7 @@ def test_develop_coding_browser(tmp_path):
 
                 def select(identifier, label):
                     page.locator(identifier).click()
-                    page.get_by_text(label, exact=True).last.click()
+                    page.get_by_text(label, exact=True).and_(page.locator(":not(button)")).last.click()
 
                 def shown(identifier, label):
                     page.wait_for_function(
@@ -65,6 +66,7 @@ def test_develop_coding_browser(tmp_path):
                 shown("#focus-auto-next", "Off")
                 page.locator("#focus-random").click()
                 page.wait_for_function("() => document.querySelector('#focus-recommendation-status')?.innerText.includes('Opened unit')")
+                page.wait_for_function("() => document.querySelector('#focus-focal-key')?.innerText.includes('key:')")
                 focal = focus_key()
                 page.locator("#focus-label-positive").click()
                 page.wait_for_function("() => document.querySelector('#focus-annotation-status')?.innerText.includes('Judgment saved')")
@@ -98,7 +100,7 @@ def test_develop_coding_browser(tmp_path):
                 )
 
                 page.get_by_text("Constructs", exact=True).first.click()
-                page.get_by_text("Browser Code", exact=True).last.click()
+                page.locator("#code-center-table").get_by_text("Browser Code", exact=True).click()
                 shown("#code-center-judgment-filter", "Present")
                 select("#code-center-judgment-filter", "Absent")
                 page.wait_for_function("() => document.querySelector('#code-center-units-table')?.innerText.includes('observation')")
