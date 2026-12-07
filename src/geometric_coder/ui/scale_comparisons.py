@@ -414,6 +414,7 @@ def register_comparison_callbacks(
     html: Any, dcc: Any,
 ) -> None:
     from dash import Input, Output, State, callback_context, no_update
+    from geometric_coder.ui.working_callbacks import consumer_operation, progress_kwargs, working_callback
     from geometric_coder.ui.app import (
         _metadata_table, _render_context_units,
     )
@@ -478,7 +479,7 @@ def register_comparison_callbacks(
             "scale_version": int(project.scale(scale_id)["version_number"]),
         }, message, []
 
-    @app.callback(
+    @working_callback(app,
         Output("scale-bootstrap-modal", "style"),
         Output("scale-bootstrap-code", "options"),
         Output("scale-bootstrap-status", "children"),
@@ -494,6 +495,7 @@ def register_comparison_callbacks(
         State("scale-bootstrap-snapshot", "data"),
         State("active-session-store", "data"),
         State("focus-refresh-store", "data"),
+        working_input="scale-bootstrap-submit",
         prevent_initial_call=True,
     )
     def manage_existing_scale_bootstrap(
@@ -502,7 +504,7 @@ def register_comparison_callbacks(
         confirmation: list[str] | None, snapshot: Any,
         session_id: int | None, refresh: int | None,
     ) -> tuple[Any, list[dict[str, Any]], str, str, Any]:
-        del opened, closed, canceled, submitted
+        del opened, closed, canceled
         trigger = callback_context.triggered_id
         if trigger in {"scale-bootstrap-close", "scale-bootstrap-cancel"}:
             return {"display": "none"}, no_update, "", no_update, no_update
@@ -530,13 +532,16 @@ def register_comparison_callbacks(
                 "", no_update,
             )
         try:
-            result = project.bootstrap_existing_scale_from_code(
-                scale_id, int(code_id),
-                expected_preview=snapshot["preview"],
-                expected_scale_version=int(snapshot["scale_version"]),
-                submission_key=snapshot["token"],
-                session_id=int(session_id) if session_id is not None else None,
-            )
+            with consumer_operation(app, submitted) as operation:
+                if operation is not None:
+                    operation.report("Saving confirmed human comparisons")
+                result = project.bootstrap_existing_scale_from_code(
+                    scale_id, int(code_id),
+                    expected_preview=snapshot["preview"],
+                    expected_scale_version=int(snapshot["scale_version"]),
+                    submission_key=snapshot["token"],
+                    session_id=int(session_id) if session_id is not None else None,
+                )
         except (KeyError, TypeError, ValueError, RuntimeError) as error:
             return {"display": "flex"}, no_update, str(error), "", no_update
         return (
@@ -661,7 +666,7 @@ def register_comparison_callbacks(
         active = spec["representation_id"] if spec is not None else None
         return options, active if any(option["value"] == active for option in options) else None
 
-    @app.callback(
+    @working_callback(app,
         Output("scale-model-train-status", "children"),
         Input("scale-model-train", "n_clicks"),
         State("focus-construct-dropdown", "value"),
@@ -682,13 +687,16 @@ def register_comparison_callbacks(
         if representation_id is None:
             return "Choose an analytic geometry before training."
         try:
-            ensure_scale_configuration(scale_id, int(representation_id))
-            tune = "tune" in (tune_values or [])
-            result = (
-                project.train_scale(
-                    scale_id, tune=True, retune_current=True,
-                ) if tune else project.train_scale(scale_id)
-            )
+            with consumer_operation(app, clicks) as operation:
+                if operation is not None:
+                    operation.report("Configuring Scale model")
+                ensure_scale_configuration(scale_id, int(representation_id))
+                tune = "tune" in (tune_values or [])
+                result = (
+                    project.train_scale(
+                        scale_id, tune=True, retune_current=True, **progress_kwargs(operation),
+                    ) if tune else project.train_scale(scale_id, **progress_kwargs(operation))
+                )
             if result["status"] == "insufficient_evidence":
                 return str(result["reason"])
             selection = result.get("training_selection", {})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Sequence
 from hashlib import blake2b
+import math
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,47 @@ EXPLORE_TRACE_NAMES = (
     "Visited overlay",
     "Focal overlay",
 )
+
+
+def semantic_score_bounds(scores: Sequence[float] | np.ndarray) -> tuple[float, float] | None:
+    """Native finite extrema; pad only an exactly constant score domain."""
+    values = np.asarray(scores, dtype=float)
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return None
+    lower, upper = float(finite.min()), float(finite.max())
+    if lower == upper:
+        padded = upper + 1e-9
+        if padded == upper:
+            padded = math.nextafter(upper, math.inf)
+        if math.isfinite(padded):
+            upper = padded
+        else:
+            lower = math.nextafter(lower, -math.inf)
+    return lower, upper
+
+
+def semantic_score_labels(values: Sequence[float]) -> list[str]:
+    """Keep familiar labels, increasing precision until distinct ticks differ."""
+    # Distinct rounded labels alone are insufficient near a rounding boundary.
+    # Keep rounding error small relative to the nearest displayed tick spacing.
+    gap = min((b - a for a, b in zip(values, values[1:])), default=math.inf)
+    tolerance = min(0.0005, gap / 100)
+
+    def accurate(labels: list[str]) -> bool:
+        return len(set(labels)) == len(values) and all(
+            abs(float(label) - value) <= tolerance
+            for label, value in zip(labels, values, strict=True)
+        )
+
+    labels = [f"{value:.3f}" for value in values]
+    if max(map(len, labels), default=0) <= 12 and accurate(labels):
+        return labels
+    for precision in range(4, 18):
+        labels = [format(value, f".{precision}g") for value in values]
+        if accurate(labels):
+            return labels
+    return [repr(value) for value in values]
 
 
 def one_dimensional_jitter_spread(coordinates: np.ndarray) -> float:
@@ -48,6 +90,7 @@ def build_geometry_figure(
     seen_unit_ids: Collection[int] = (),
     focal_unit_id: int | None = None,
     semantic_scores: Sequence[float] | None = None,
+    semantic_method: str = "cosine",
     topic_colors: Sequence[str] | None = None,
     geometry_name: str = "Geometry",
     view_name: str = "View",
@@ -144,7 +187,12 @@ def build_geometry_figure(
         )
 
     filtered_positions = np.flatnonzero(~eligible_array)
-    active_positions = np.flatnonzero(eligible_array)
+    unscored_positions = (np.flatnonzero(eligible_array & ~np.isfinite(semantic))
+                          if semantic is not None and semantic_method == "rerank"
+                          else np.empty(0, dtype=int))
+    active_positions = (np.flatnonzero(eligible_array & np.isfinite(semantic))
+                        if semantic is not None and semantic_method == "rerank"
+                        else np.flatnonzero(eligible_array))
     add_base_points(
         filtered_positions,
         name=EXPLORE_TRACE_NAMES[EXPLORE_FILTERED_TRACE_INDEX],
@@ -211,14 +259,17 @@ def build_geometry_figure(
         size=11.5,
     )
 
+    if semantic is not None and semantic_method == "rerank":
+        add_base_points(unscored_positions, name="Unscored", fill="#111111",
+                        opacity=0.9, outline="#111111", outline_width=0.55)
+        for trace in figure.data[:-1]:
+            trace.showlegend = False
+        figure.data[-1].showlegend = True
+
     # Apply one shared semantic colorscale and show one conventional Plotly
     # colorbar on the base eligible trace. Navigation overlays stay colorless.
     if semantic is not None:
-        finite = semantic[np.isfinite(semantic)]
-        color_min = float(np.min(finite)) if finite.size else 0.0
-        color_max = float(np.max(finite)) if finite.size else 1.0
-        if np.isclose(color_min, color_max):
-            color_max = color_min + 1e-9
+        color_min, color_max = semantic_score_bounds(semantic) or (0.0, 1.0)
         trace = figure.data[EXPLORE_ELIGIBLE_TRACE_INDEX]
         trace.marker.colorscale = [
             [0.0, "#2457c5"],
@@ -228,16 +279,16 @@ def build_geometry_figure(
         trace.marker.cmax = color_max
         trace.marker.showscale = bool(active_positions.size)
         if active_positions.size:
-            color_mid = (color_min + color_max) / 2.0
+            # Avoid overflow and omit a midpoint that rounds to an endpoint.
+            color_mid = color_min / 2.0 + color_max / 2.0
+            ticks = [color_min, color_max]
+            if color_min < color_mid < color_max:
+                ticks.insert(1, color_mid)
             trace.marker.colorbar = {
-                "title": {"text": "Cosine similarity", "side": "right"},
+                "title": {"text": "Reranking score" if semantic_method == "rerank" else "Cosine similarity", "side": "right"},
                 "tickmode": "array",
-                "tickvals": [color_min, color_mid, color_max],
-                "ticktext": [
-                    f"{color_min:.3f}",
-                    f"{color_mid:.3f}",
-                    f"{color_max:.3f}",
-                ],
+                "tickvals": ticks,
+                "ticktext": semantic_score_labels(ticks),
                 "thickness": 14,
                 "len": 0.72,
                 "x": 1.015,
@@ -256,7 +307,7 @@ def build_geometry_figure(
         clickmode="event",
         dragmode="zoom",
         uirevision=uirevision or f"{geometry_name}:{view_name}:{page_label or ''}",
-        showlegend=False,
+        showlegend=semantic is not None and semantic_method == "rerank",
         xaxis={"visible": False, "showgrid": False, "zeroline": False},
         yaxis={"visible": False, "showgrid": False, "zeroline": False, "scaleanchor": "x"},
     )

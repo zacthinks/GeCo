@@ -18,5 +18,6 @@ def test_standard_install_includes_embeddings_without_extras():
     root = Path(__file__).resolve().parents[1]
     with (root / "pyproject.toml").open("rb") as handle:
         project = tomllib.load(handle)["project"]
-    assert "sentence-transformers>=3.4" in project["dependencies"]
+    assert "sentence-transformers>=5.6.0" in project["dependencies"]
+    assert "transformers>=4.51" in project["dependencies"]
     assert "optional-dependencies" not in project

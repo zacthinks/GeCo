@@ -9,6 +9,7 @@ def test_semantic_loading_tracks_expensive_candidate_callback() -> None:
         / "src" / "geometric_coder" / "ui" / "app.py"
     ).read_text(encoding="utf-8")
     assert '"semantic-result-candidate": "data"' in app_source
+    assert '"rerank-work-outcome": "data"' in app_source
     assert '"semantic-scores-store": "data"' not in app_source
     assert 'Output("semantic-result-candidate", "data")' in app_source
 
@@ -21,7 +22,7 @@ def test_empty_semantic_update_does_not_cancel_topic_coloring() -> None:
     # The semantic candidate callback can complete after the Topic Model has
     # activated its coloring and cleared the previously active query.
     # A blank-query callback must not write "plain" over "dominant"/"intensity".
-    assert 'function(candidate, query, geometryId, currentColorMode)' in app_source
+    assert 'function(candidate, query, geometryId, currentColorMode, currentScores)' in app_source
     assert 'currentColorMode === "semantic" ? "plain" : no' in app_source
     assert 'State("topic-color-mode", "data")' in app_source
 
@@ -635,7 +636,8 @@ def test_semantic_search_only_scores_selected_geometry_and_does_not_replay_on_re
         / "src" / "geometric_coder" / "ui" / "app.py"
     ).read_text(encoding="utf-8")
     assert 'State("geometry-dropdown", "value")' in source
-    assert 'project.semantic_search(clean, geometry_names=[str(selected["name"])])' in source
+    assert 'clean, geometry_names=[str(selected["name"])],' in source
+    assert 'expected_generation=generation' in source
     assert "initial_semantic_scores = project.semantic_search" not in source
     assert "scores = project.semantic_search(query) if query else {}" not in source
 
@@ -643,9 +645,29 @@ def test_semantic_search_only_scores_selected_geometry_and_does_not_replay_on_re
 def test_semantic_query_cache_and_compact_modal_contract() -> None:
     source = (Path(__file__).resolve().parents[1] / "src/geometric_coder/ui/app.py").read_text()
     assert "_resumable_session_state(" in source
-    assert 'cache.find(clean, int(geometry_id), expected_query_id=qid)' in source
-    assert 'cache.store(clean, int(geometry_id), scores, expected_query_id=qid)' in source
-    assert 'Input("semantic-query", "n_submit")' in source
+    compact = " ".join(source.split())
+    assert 'cache.find(clean, int(geometry_id), expected_query_id=qid, expected_generation=generation)' in compact
+    assert 'cache.store(clean, int(geometry_id), scores, expected_query_id=qid, expected_generation=generation)' in compact
+    assert 'cache.cosine_identity(clean) != identity' in source
+    # Both editors submit through the same callback; draft value changes do not.
+    submission = source.split("def submit_semantic_query(", 1)[0].rsplit(
+        "@app.callback(", 1
+    )[1]
+    assert submission.count('Input("semantic-search-button", "n_clicks")') == 1
+    assert submission.count('Input("semantic-expanded-search", "n_clicks")') == 1
+    assert submission.count("Input(") == 2
+    for editor in ("semantic-query", "semantic-expanded-query",
+                   "semantic-rerank-option", "semantic-expanded-rerank-option"):
+        assert f'State("{editor}", "value")' in submission
+    assert source.count("def submit_semantic_query(") == 1
+    key_handler = (Path(__file__).resolve().parents[1]
+                   / "src/geometric_coder/ui/assets/semantic-query.js").read_text(encoding="utf-8")
+    assert 'event.target?.id !== "semantic-query"' in key_handler
+    assert 'event.key !== "Enter"' in key_handler
+    assert "event.isComposing" in key_handler
+    assert "event.preventDefault()" in key_handler
+    assert "!event.repeat" in key_handler
+    assert 'document.getElementById("semantic-search-button")?.click()' in key_handler
     assert 'id="semantic-load-open"' in source
     assert 'id="semantic-load-modal"' in source
     assert 'id="semantic-active-query"' in source
@@ -678,7 +700,16 @@ def test_semantic_search_success_is_silent_and_controls_fit_one_row() -> None:
     assert "Loaded cached semantic similarity in" not in source
     assert 'status = ""' in source
     assert "grid-template-columns: minmax(0, 1fr) auto auto;" in css
-    assert ".semantic-query-row > #semantic-query" in css
+    assert 'className="semantic-query-input-wrap"' in source
+    assert 'id="semantic-query", value="", rows=1' in source
+    assert 'id="semantic-expand-open"' in source
+    editor_css = css.split(".semantic-query-input-wrap > #semantic-query {", 1)[1].split("}", 1)[0]
+    assert "width: 100%;" in editor_css
+    assert "height: 38px;" in editor_css
+    assert "min-height: 38px;" in editor_css
+    assert "max-height: 38px;" in editor_css
+    assert "resize: none;" in editor_css
+    assert "overflow: hidden;" in editor_css
     assert ".representation-detail-actions > button" in css
     assert 'className="danger-action", title="Delete saved query"' in source
 
@@ -729,7 +760,9 @@ def test_explore_cards_stretch_equal_height_and_semantic_slider_has_no_hover_too
         'id="semantic-range-wrap",', 1
     )[0]
     assert "tooltip=" not in slider
-    assert "marks=(" in slider
+    # Marks are calculated with the same precision-aware helper as updates.
+    assert "marks=semantic_marks" in slider
+    assert '_semantic_range_controls(bounds, initial_state.get("semantic_range"))' in source
 
 
 def test_semantic_candidate_is_checked_against_current_browser_request() -> None:
@@ -743,7 +776,7 @@ def test_semantic_candidate_is_checked_against_current_browser_request() -> None
     # Phase 3 keeps full vectors server-side; callbacks resolve a validated
     # query/geometry/snapshot selector rather than reading browser-held vectors.
     assert 'selected_semantic_scores(all_semantic_scores, active_query, geometry_id)' in source
-    assert 'project.saved_semantic_searches.query_id(clean) != expected_query_id' in source
+    assert 'project.saved_semantic_searches.cosine_identity(clean) != (expected_query_id, expected_generation)' in source
     assert "expected_query_id=qid" in source
 
 
@@ -754,8 +787,8 @@ def test_explanatory_tooltips_disable_cursor_and_avoid_viewport_top_clipping() -
     assert ".geco-tooltip-disabled .geco-tooltip { cursor: inherit; }" in css
     assert "top: calc(100% + 7px);" in css
     assert "bottom: calc(100% + 7px);" not in css
-    assert "Calculate similarity between search text and other units using the selected geometry." in app
-    assert "Requires support for new translations." in app
+    assert "Cosine similarity requires a geometry supporting new translations." in app
+    assert "Reranking scores query-document pairs independently of geometry." in app
 
 
 def test_develop_prediction_geometry_has_explicit_score_type_toggle() -> None:

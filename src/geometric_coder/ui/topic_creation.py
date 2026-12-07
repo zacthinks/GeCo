@@ -450,6 +450,7 @@ def create_topic_model(
     geometry_id: int,
     recipe: str,
     parameters: Mapping[str, Any] | None = None,
+    progress: Any = None,
 ) -> TopicCreationResult:
     """Fit or reuse one TeAL artifact and register one GeCo Topic Model.
 
@@ -476,6 +477,8 @@ def create_topic_model(
     from text_analysis_lab.core.project import Project
     from text_analysis_lab.translators import ArgMax
 
+    if progress is not None:
+        progress("Opening linked topic source")
     with Project.open(path) as teal:
         links = [
             row for row in teal.geco.list()
@@ -489,6 +492,8 @@ def create_topic_model(
             membership, description = source, None
         else:
             operator = _operator_for_recipe(recipe, parameters or {})
+            if progress is not None:
+                progress("Computing topic membership in TeAL")
             outputs = teal.translate(
                 operator, source,
                 memo=f"Requested from GeCo Topic Models: {clean_name!r}, "
@@ -496,10 +501,14 @@ def create_topic_model(
             )
             membership = outputs["output"]
             description = outputs.get("topics") if recipe == "lda" else None
+        if progress is not None:
+            progress("Computing dominant topics in TeAL")
         dominant = teal.translate(
             ArgMax(), membership,
             memo=f"Dominant component for Topic Model {clean_name!r}.",
         )["output"]
+        if progress is not None:
+            progress("Registering topic model")
         with teal.geco.open(str(links[0]["name"])) as linked:
             model_id = linked.add_topic_model(
                 clean_name,

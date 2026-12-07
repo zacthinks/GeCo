@@ -16,6 +16,9 @@ from geometric_coder.ui.representation_manager import (
     unregister_representation,
 )
 from geometric_coder.ui.topic_creation import teal_linked_project
+from geometric_coder.ui.working_callbacks import (
+    consumer_operation, progress_kwargs, working_callback,
+)
 from geometric_coder.ui.text_geometry import (
     TOKEN_FLAGS, TOKEN_FIELDS, available_spacy_token_artifacts, create_text_geometry,
     parse_sentence_transformer_model,
@@ -25,23 +28,23 @@ from geometric_coder.ui.text_geometry import (
 # Small curated discovery list; model execution remains TeAL-owned. Use cosine
 # variants for Multi-QA because GeCo's semantic search compares cosine scores.
 SENTENCE_TRANSFORMER_PRESETS = [
-    {"label": "General · All MiniLM L12 (recommended, 384d)",
+    {"label": "General · All MiniLM L12 · 33.4M params · 128 tokens · English · 384d",
      "value": "sentence-transformers/all-MiniLM-L12-v2"},
-    {"label": "General · All MiniLM L6 (fast, 384d)",
+    {"label": "General · All MiniLM L6 · 22.7M params · 256 tokens · English · 384d",
      "value": "sentence-transformers/all-MiniLM-L6-v2"},
-    {"label": "General · All MPNet Base (768d)",
+    {"label": "General · All MPNet Base · ~109M params · 384 tokens · English · 768d",
      "value": "sentence-transformers/all-mpnet-base-v2"},
-    {"label": "General · All DistilRoBERTa (768d)",
+    {"label": "General · All DistilRoBERTa · 82.1M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/all-distilroberta-v1"},
-    {"label": "Search / Q&A · Multi-QA MPNet (768d)",
+    {"label": "Search / Q&A · Multi-QA MPNet · ~109M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/multi-qa-mpnet-base-cos-v1"},
-    {"label": "Search / Q&A · Multi-QA DistilBERT (768d)",
+    {"label": "Search / Q&A · Multi-QA DistilBERT · 66.4M params · 512 tokens · English · 768d",
      "value": "sentence-transformers/multi-qa-distilbert-cos-v1"},
-    {"label": "Search / Q&A · Multi-QA MiniLM L6 (384d)",
+    {"label": "Search / Q&A · Multi-QA MiniLM L6 · 22.7M params · 512 tokens · English · 384d",
      "value": "sentence-transformers/multi-qa-MiniLM-L6-cos-v1"},
-    {"label": "Multilingual · MiniLM L12 (384d)",
+    {"label": "Multilingual · MiniLM L12 · ~118M params · 128 tokens · 50 languages · 384d",
      "value": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"},
-    {"label": "Multilingual · MPNet (768d)",
+    {"label": "Multilingual · MPNet · ~278M params · 128 tokens · 50 languages · 768d",
      "value": "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"},
 ]
 DEFAULT_SENTENCE_TRANSFORMER_MODEL = SENTENCE_TRANSFORMER_PRESETS[0]["value"]
@@ -1120,7 +1123,7 @@ def register_representation_callbacks(
     def token_source_settings(selection: str | None) -> dict[str, str]:
         return {} if selection in (None, "new") else {"display": "none"}
 
-    @app.callback(
+    @working_callback(app,
         Output("representation-refresh-store", "data", allow_duplicate=True),
         Output("view-refresh-store", "data", allow_duplicate=True),
         Output("representation-wizard-status", "children"),
@@ -1185,67 +1188,71 @@ def register_representation_callbacks(
             return no_update, no_update, "Choose a source representation."
         params = {item["name"]: value for item, value in zip(ids, values, strict=True)}
         try:
-            if mode == "geometry" and origin == "text":
-                flags = {
-                    item["name"]: value
-                    for item, value in zip(flag_ids, flag_values, strict=True)
-                }
-                created = create_text_geometry(
-                    project, name=name or "", method=recipe or "",
-                    model=(selected_sentence_transformer_model(
-                        transformer_model, custom_transformer_model,
-                    ) if recipe == "sentence_transformer" else spacy_model),
-                    revision=model_revision or None, token_field=token_field or "text",
-                    token_flags=flags,
-                    existing_tokens=(token_source if token_source not in (None, "new")
-                                     else None),
-                    empty_doc=empty_doc or "raise",
-                    ngram_min=int(ngram_min or 1),
-                    ngram_max=int(ngram_max or 1),
-                    min_df=int(min_df or 1), max_features=(
-                        int(max_features) if max_features is not None else None
-                    ),
-                    binary="binary" in (binary or []),
-                    normalize="normalize" in (normalize or []),
-                    truncation=truncation or "error",
-                )
-                result_id = created.geometry_id
-                label = "geometry"
-            elif mode == "geometry" and origin == "representation" and recipe == "metadata":
-                settings = {
-                    item["name"]: {
-                        "transform": method, "width": width, "anchor": anchor,
-                        "n_bins": count, "boundaries": boundaries,
+            with consumer_operation(app, _clicks) as operation:
+                if mode == "geometry" and origin == "text":
+                    flags = {
+                        item["name"]: value
+                        for item, value in zip(flag_ids, flag_values, strict=True)
                     }
-                    for item, method, width, anchor, count, boundaries in zip(
-                        metadata_ids, metadata_methods, metadata_widths,
-                        metadata_anchors, metadata_counts, metadata_boundaries,
-                        strict=True,
+                    created = create_text_geometry(
+                        project, name=name or "", method=recipe or "",
+                        model=(selected_sentence_transformer_model(
+                            transformer_model, custom_transformer_model,
+                        ) if recipe == "sentence_transformer" else spacy_model),
+                        revision=model_revision or None, token_field=token_field or "text",
+                        token_flags=flags,
+                        existing_tokens=(token_source if token_source not in (None, "new")
+                                         else None),
+                        empty_doc=empty_doc or "raise",
+                        ngram_min=int(ngram_min or 1),
+                        ngram_max=int(ngram_max or 1),
+                        min_df=int(min_df or 1), max_features=(
+                            int(max_features) if max_features is not None else None
+                        ),
+                        binary="binary" in (binary or []),
+                        normalize="normalize" in (normalize or []),
+                        truncation=truncation or "error",
+                        **progress_kwargs(operation),
                     )
-                }
-                selected = selected_metadata or []
-                if len(selected) != len(set(selected)) or any(field not in settings for field in selected):
-                    raise ValueError("Choose valid metadata fields.")
-                created = create_metadata_geometry(
-                    project, name=name or "", source_representation_id=int(source),
-                    metadata_specs={field: settings[field] for field in selected},
-                )
-                result_id = created.geometry_id
-                label = "geometry"
-            elif mode == "view":
-                result_id = create_view(
-                    project, name=name or "", source_representation_id=int(source),
-                    method=recipe or "umap", dimensions=int(view_dimensions or 2),
-                    parameters=params,
-                )
-                label = "2D view"
-            else:
-                created = create_geometry(
-                    project, name=name or "", source_representation_id=int(source),
-                    recipe=recipe or "umap", parameters=params,
-                )
-                result_id = created.geometry_id
-                label = "geometry"
+                    result_id = created.geometry_id
+                    label = "geometry"
+                elif mode == "geometry" and origin == "representation" and recipe == "metadata":
+                    settings = {
+                        item["name"]: {
+                            "transform": method, "width": width, "anchor": anchor,
+                            "n_bins": count, "boundaries": boundaries,
+                        }
+                        for item, method, width, anchor, count, boundaries in zip(
+                            metadata_ids, metadata_methods, metadata_widths,
+                            metadata_anchors, metadata_counts, metadata_boundaries,
+                            strict=True,
+                        )
+                    }
+                    selected = selected_metadata or []
+                    if len(selected) != len(set(selected)) or any(field not in settings for field in selected):
+                        raise ValueError("Choose valid metadata fields.")
+                    created = create_metadata_geometry(
+                        project, name=name or "", source_representation_id=int(source),
+                        metadata_specs={field: settings[field] for field in selected},
+                        **progress_kwargs(operation),
+                    )
+                    result_id = created.geometry_id
+                    label = "geometry"
+                elif mode == "view":
+                    result_id = create_view(
+                        project, name=name or "", source_representation_id=int(source),
+                        method=recipe or "umap", dimensions=int(view_dimensions or 2),
+                        parameters=params, **progress_kwargs(operation),
+                    )
+                    label = "2D view"
+                else:
+                    created = create_geometry(
+                        project, name=name or "", source_representation_id=int(source),
+                        recipe=recipe or "umap", parameters=params,
+                        **progress_kwargs(operation),
+                    )
+                    result_id = created.geometry_id
+                    label = "geometry"
         except Exception as exc:
             return no_update, no_update, f"Creation failed: {exc}"
         refresh_geometry_cache()

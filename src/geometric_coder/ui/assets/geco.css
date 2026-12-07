@@ -157,7 +157,58 @@ label { display: block; margin-bottom: 0.34rem; font-size: 0.82rem; font-weight:
   gap: 0.45rem;
   margin-bottom: 0.1rem;
 }
-.semantic-query-row > #semantic-query { min-width: 0; width: 100%; }
+.semantic-query-input-wrap { position: relative; min-width: 0; }
+.semantic-query-input-wrap > #semantic-query {
+  display: block;
+  width: 100%;
+  height: 38px;
+  min-height: 38px;
+  max-height: 38px;
+  padding-right: 2.25rem;
+  resize: none;
+  white-space: pre;
+  overflow: hidden;
+  line-height: 1.25;
+}
+#semantic-expand-open {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  bottom: 3px;
+  width: 32px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--geco-green-dark);
+  font-size: 1.25rem;
+  line-height: 1;
+}
+#semantic-expand-open:hover { background: var(--geco-green-100); }
+#semantic-expand-open:focus-visible { outline: 2px solid var(--geco-green-dark); outline-offset: -2px; }
+.semantic-expanded-card { width: min(840px, calc(100vw - 2rem)); }
+.semantic-expanded-card > label { margin-top: 1rem; }
+#semantic-expanded-query {
+  display: block;
+  width: 100%;
+  min-height: min(42vh, 17rem);
+  max-height: 55vh;
+  resize: vertical;
+  padding: 0.75rem;
+  border: 1px solid #c9cfd1;
+  border-radius: 8px;
+  font: inherit;
+  line-height: 1.5;
+}
+.semantic-expanded-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.85rem;
+}
 .semantic-query-row > button { width: auto; white-space: nowrap; }
 
 .semantic-clear-action {
@@ -499,6 +550,125 @@ label { display: block; margin-bottom: 0.34rem; font-size: 0.82rem; font-weight:
   border: 1px solid #e0e5e2;
   border-radius: 8px;
 }
+/* Saved semantic searches: table headers stay visible during vertical scrolling. */
+.semantic-load-card { width: min(1080px, calc(100vw - 2rem)); }
+.semantic-load-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+  align-items: end;
+  margin: 0.9rem 0 0.7rem;
+}
+.semantic-load-controls > div { min-width: 0; }
+#semantic-load-search { width: 100%; min-height: 38px; }
+.semantic-load-list {
+  max-height: min(56vh, 34rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid #e0e5e2;
+  border-radius: 8px;
+}
+.semantic-load-list > .filter-empty-state { padding: 0.75rem; margin: 0; }
+.semantic-load-table {
+  width: 100%;
+  min-width: 720px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.86rem;
+}
+.semantic-load-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 0.65rem 0.75rem;
+  text-align: left;
+  background: #eef6f0;
+  color: var(--geco-green-900);
+  border-bottom: 1px solid #d7e2da;
+}
+.semantic-load-table th:nth-child(2) { width: 145px; }
+.semantic-load-table th:nth-child(3) { width: 158px; }
+.semantic-load-table th:nth-child(4) { width: 158px; }
+.semantic-load-table .semantic-load-row {
+  display: table-row;
+  padding: 0;
+  border: 0;
+}
+.semantic-load-table td {
+  padding: 0.7rem 0.75rem;
+  border-bottom: 1px solid #e0e5e2;
+  vertical-align: middle;
+  min-width: 0;
+}
+.semantic-load-table tbody tr:last-child td { border-bottom: 0; }
+.semantic-load-table tbody tr:nth-child(even) { background: #fafcfb; }
+.semantic-load-query-title {
+  display: block;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.semantic-load-query-details > summary {
+  display: block;
+  list-style: none;
+  cursor: pointer;
+}
+.semantic-load-query-details > summary::-webkit-details-marker { display: none; }
+.semantic-load-query-details:not([open]) .semantic-load-query-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.semantic-load-expand-label, .semantic-load-collapse-label {
+  display: inline-block;
+  margin-top: 0.2rem;
+  color: var(--geco-green-dark);
+  text-decoration: underline;
+  font-size: 0.74rem;
+}
+.semantic-load-query-details:not([open]) .semantic-load-collapse-label,
+.semantic-load-query-details[open] .semantic-load-expand-label,
+.semantic-load-query-details[data-query-fits="true"]:not([open]) .semantic-load-expand-label { display: none; }
+.semantic-load-query-details[data-query-fits="true"]:not([open]) > summary { cursor: text; }
+.semantic-load-metadata {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.5rem;
+  margin-top: 0.25rem;
+  color: #5d675f;
+  font-size: 0.76rem;
+  line-height: 1.4;
+}
+.semantic-load-metadata > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.semantic-load-metadata > * + *::before { content: "·"; margin-right: 0.5rem; }
+.semantic-load-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.semantic-load-coverage { white-space: nowrap; }
+.semantic-load-method-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 0.28rem 0.45rem;
+  border: 1px solid;
+  border-radius: 999px;
+  font-size: 0.73rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.semantic-load-method-badge.cosine { background: #e7f1ea; color: #255c3b; border-color: #a5c8af; }
+.semantic-load-method-badge.rerank { background: #e8eef9; color: #284c85; border-color: #b6c8e4; }
+.semantic-load-date { color: #5d675f; font-size: 0.79rem; font-variant-numeric: tabular-nums; }
+.semantic-load-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem; }
+.semantic-load-actions > button { padding: 0.45rem 0.52rem; white-space: nowrap; }
+@media (max-width: 600px) {
+  .semantic-load-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .semantic-load-controls > div:first-child { grid-column: 1 / -1; }
+}
+
 .saved-filter-set-description { min-width: 0; }
 .saved-filter-set-description strong,
 .saved-filter-set-description small { display: block; }
@@ -1684,3 +1854,28 @@ body:has(#scale-reading-second .context-truncated:not(.context-at-limit)) #scale
 body:has(#scale-prediction-preview .context-truncated:not(.context-at-limit)) #scale-prediction-context-expand {
   display: inline-flex;
 }
+
+/* Optional controls are inserted into the existing custom spinner by working.js. */
+.geco-working-details {
+  display: grid;
+  justify-items: center;
+  gap: 0.55rem;
+  width: 100%;
+}
+.geco-working-details[hidden], .geco-working-details [hidden] {
+  display: none !important;
+}
+.geco-working-details progress {
+  width: min(270px, calc(100vw - 5rem));
+  accent-color: #2f744a;
+}
+.geco-working-details button {
+  border: 1px solid #65766b;
+  border-radius: 6px;
+  padding: 0.45rem 1rem;
+  background: white;
+  color: #17251c;
+  cursor: pointer;
+}
+.geco-working-details button:disabled { cursor: default; opacity: 0.6; }
+.geco-working-details button:focus-visible { outline: 3px solid #2f744a; }

@@ -20,7 +20,7 @@ from geometric_coder.committee_stacking import (
     TRAINABLE_COMMITTEE_AGGREGATIONS, normalize_aggregation_hyperparameters,
 )
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 _SAVED_SEARCH_SQL = (
     """CREATE TABLE semantic_search_results (
@@ -976,6 +976,102 @@ def _migrate_21_to_22(connection: sqlite3.Connection) -> None:
     )
 
 
+# Keep _QUERY_SEARCH_SQL unchanged for the historical 16 -> 17 migration.
+_TYPED_SEARCH_SQL = (
+    """CREATE TABLE semantic_search_results (
+        result_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        query_id INTEGER NOT NULL REFERENCES semantic_queries(query_id) ON DELETE CASCADE,
+        method TEXT NOT NULL DEFAULT 'cosine' CHECK (method IN ('cosine', 'rerank')),
+        geometry_id INTEGER,
+        model_id TEXT,
+        signature TEXT NOT NULL,
+        unit_count INTEGER NOT NULL,
+        scores_blob BLOB NOT NULL,
+        coverage_blob BLOB,
+        scored_count INTEGER,
+        provenance_json TEXT,
+        range_json TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(query_id, geometry_id),
+        CHECK ((method='cosine' AND geometry_id IS NOT NULL AND model_id IS NULL
+                AND coverage_blob IS NULL AND scored_count IS NULL AND provenance_json IS NULL)
+            OR (method='rerank' AND geometry_id IS NULL AND model_id IS NOT NULL
+                AND length(trim(model_id)) > 0 AND coverage_blob IS NOT NULL
+                AND scored_count IS NOT NULL AND scored_count BETWEEN 1 AND unit_count
+                AND provenance_json IS NOT NULL))
+    )""",
+    "CREATE INDEX semantic_search_results_geometry_idx ON semantic_search_results(geometry_id)",
+    """CREATE UNIQUE INDEX semantic_search_results_model_idx
+       ON semantic_search_results(query_id, model_id) WHERE method='rerank'""",
+)
+
+
+def _migrate_22_to_23(connection: sqlite3.Connection) -> None:
+    """Preserve cosine identities and score bytes; add typed partial results."""
+    query_columns = {r["name"] for r in connection.execute("PRAGMA table_info(semantic_queries)")}
+    if "cosine_registered" not in query_columns:
+        connection.execute(
+            "ALTER TABLE semantic_queries ADD COLUMN cosine_registered INTEGER NOT NULL "
+            "DEFAULT 1 CHECK (cosine_registered IN (0, 1))"
+        )
+    if "cosine_generation" not in query_columns:
+        connection.execute(
+            "ALTER TABLE semantic_queries ADD COLUMN cosine_generation INTEGER NOT NULL DEFAULT 0"
+        )
+    columns = {r["name"] for r in connection.execute("PRAGMA table_info(semantic_search_results)")}
+    # Tests that simulate historical schemas may retain unrelated current tables.
+    if "method" not in columns:
+        sequence = connection.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='semantic_search_results'"
+        ).fetchone()
+        connection.execute("ALTER TABLE semantic_search_results RENAME TO semantic_search_results_v22")
+        connection.execute("DROP INDEX semantic_search_results_geometry_idx")
+        for statement in _TYPED_SEARCH_SQL:
+            connection.execute(statement)
+        connection.execute("""INSERT INTO semantic_search_results
+            (result_id, query_id, geometry_id, signature, unit_count, scores_blob, range_json, created_at)
+            SELECT result_id, query_id, geometry_id, signature, unit_count, scores_blob, range_json, created_at
+            FROM semantic_search_results_v22""")
+        connection.execute("DROP TABLE semantic_search_results_v22")
+        if sequence is not None:
+            connection.execute(
+                "UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='semantic_search_results'",
+                (sequence[0],),
+            )
+            connection.execute(
+                "INSERT INTO sqlite_sequence(name, seq) SELECT 'semantic_search_results', ? "
+                "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='semantic_search_results')",
+                (sequence[0],),
+            )
+    connection.execute("""CREATE TABLE IF NOT EXISTS semantic_search_revisions (
+        singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+        source_revision INTEGER NOT NULL DEFAULT 0,
+        result_revision INTEGER NOT NULL DEFAULT 0
+    )""")
+    connection.execute("INSERT OR IGNORE INTO semantic_search_revisions(singleton) VALUES (1)")
+    # Local atomic texts are immutable via ordinary APIs, including linked
+    # projects. A revision detects direct edits without reading all texts.
+    for suffix, event in (
+        ("insert", "INSERT"), ("delete", "DELETE"),
+        ("update", "UPDATE OF row_position, unit_id, user_key_json, text, observation_id"),
+    ):
+        connection.execute(f"""CREATE TRIGGER IF NOT EXISTS semantic_source_{suffix}
+            AFTER {event} ON units BEGIN
+                UPDATE semantic_search_revisions SET source_revision=source_revision+1;
+            END""")
+    for suffix, event, row in (
+        ("insert", "INSERT", "NEW"), ("delete", "DELETE", "OLD"), ("update", "UPDATE", "NEW"),
+    ):
+        connection.execute(f"""CREATE TRIGGER IF NOT EXISTS semantic_rerank_{suffix}
+            AFTER {event} ON semantic_search_results WHEN {row}.method='rerank' BEGIN
+                UPDATE semantic_search_revisions SET result_revision=result_revision+1;
+            END""")
+    connection.execute("""CREATE TRIGGER IF NOT EXISTS semantic_query_delete
+        AFTER DELETE ON semantic_queries BEGIN
+            UPDATE semantic_search_revisions SET result_revision=result_revision+1;
+        END""")
+
+
 # Each forward step is a fixed historical change, not a rewrite of old schemas.
 # Add a new entry whenever SCHEMA_VERSION increases.
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
@@ -988,6 +1084,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     19: _migrate_19_to_20,
     20: _migrate_20_to_21,
     21: _migrate_21_to_22,
+    22: _migrate_22_to_23,
 }
 
 
@@ -1033,6 +1130,7 @@ class ProjectDatabase:
             connection.executescript(_SCHEMA)
             for statement in _QUERY_SEARCH_SQL:
                 connection.execute(statement)
+            _migrate_22_to_23(connection)
             for statement in _CONSTRUCT_SCHEMA_SQL:
                 connection.execute(statement)
             for statement in _SCALER_SCHEMA_SQL:
@@ -1743,11 +1841,20 @@ class ProjectDatabase:
         supports_transform: bool = False,
         storage_kind: str = "local",
         external_ref: Any | None = None,
+        expected_geometry: tuple[Any, ...] | None = None,
     ) -> int:
         """Register a local or externally backed two-dimensional view."""
         if storage_kind not in {"local", "external"}:
             raise ValueError("storage_kind must be 'local' or 'external'")
         with self.connect() as connection:
+            if expected_geometry is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                source = connection.execute(
+                    "SELECT created_at, matrix_path, state_path FROM geometries WHERE geometry_id=?",
+                    (int(geometry_id),),
+                ).fetchone()
+                if source is None or tuple(source) != expected_geometry:
+                    raise ValueError("Source geometry changed; recreate the view.")
             cursor = connection.execute(
                 """
                 INSERT INTO views(
@@ -6339,6 +6446,9 @@ class ProjectDatabase:
         classifier_fit_ids: Sequence[int],
         committee_fit_id: int | None = None,
         proposals: Sequence[Mapping[str, Any]],
+        expected_annotation_ids: Sequence[int] | None = None,
+        expected_eligible_annotation_ids: Sequence[int] | None = None,
+        expected_unit_ids: Sequence[int] | None = None,
     ) -> int:
         """Persist one immutable draft proposal run and its exact component fits."""
         if aggregation not in COMMITTEE_AGGREGATIONS:
@@ -6352,6 +6462,85 @@ class ProjectDatabase:
         if not proposals:
             raise ValueError("No eligible units remain for Apply proposals.")
         with self.connect() as connection:
+            if (expected_annotation_ids is not None or expected_unit_ids is not None
+                    or expected_eligible_annotation_ids is not None):
+                connection.execute("BEGIN IMMEDIATE")
+            if expected_annotation_ids is not None:
+                rows = connection.execute(
+                    "SELECT annotation_event_id FROM current_annotations "
+                    "WHERE code_id=? ORDER BY observation_id, code_id",
+                    (int(code_id),),
+                ).fetchall()
+                if [int(row["annotation_event_id"]) for row in rows] != list(expected_annotation_ids):
+                    raise ValueError("Human evidence changed; regenerate the proposal draft.")
+            if expected_eligible_annotation_ids is not None:
+                # Match the project training-evidence rule: only positive/negative
+                # assignments, excluding this code's inactive/deleted teaching examples.
+                rows = connection.execute(
+                    """SELECT ca.annotation_event_id FROM current_annotations AS ca
+                       LEFT JOIN teaching_examples AS te
+                         ON te.observation_id = ca.observation_id AND te.code_id = ca.code_id
+                       WHERE ca.code_id = ? AND ca.value IN ('positive', 'negative')
+                         AND COALESCE(te.status, 'active') = 'active'
+                       ORDER BY ca.observation_id, ca.code_id""",
+                    (int(code_id),),
+                ).fetchall()
+                if [int(row[0]) for row in rows] != list(expected_eligible_annotation_ids):
+                    raise ValueError("Human evidence eligibility changed; regenerate the proposal draft.")
+            if expected_unit_ids is not None:
+                unit_rows = connection.execute(
+                    "SELECT unit_id FROM units ORDER BY row_position"
+                )
+                if [int(row[0]) for row in unit_rows] != list(expected_unit_ids):
+                    raise ValueError("The atomic observation universe changed; regenerate the proposal draft.")
+                # A retained fit can intentionally be scientifically stale.
+                # Verify its frozen identity and source membership, not its
+                # freshness relative to current labels or model configuration.
+                fit_specs = []
+                for fit_id in classifier_fit_ids:
+                    fit = connection.execute(
+                        "SELECT classifier_spec_id, code_id FROM classifier_fits WHERE classifier_fit_id=?",
+                        (int(fit_id),),
+                    ).fetchone()
+                    if fit is None or int(fit["code_id"]) != int(code_id):
+                        raise ValueError("The retained classifier fit is unavailable.")
+                    fit_specs.append(int(fit["classifier_spec_id"]))
+                if source_kind == "classifier":
+                    source = connection.execute(
+                        "SELECT code_id, status FROM classifier_specs WHERE classifier_spec_id=?",
+                        (int(source_id),),
+                    ).fetchone()
+                    if (source is None or int(source["code_id"]) != int(code_id)
+                            or source["status"] != "active" or fit_specs != [int(source_id)]):
+                        raise ValueError("The selected classifier changed or was removed.")
+                else:
+                    source = connection.execute(
+                        "SELECT code_id, status, aggregation FROM classifier_committees WHERE committee_id=?",
+                        (int(source_id),),
+                    ).fetchone()
+                    if (source is None or int(source["code_id"]) != int(code_id)
+                            or source["status"] != "active"):
+                        raise ValueError("The selected committee was removed.")
+                    if committee_fit_id is not None:
+                        learned = connection.execute(
+                            "SELECT code_id, committee_id, aggregation, member_fit_ids_json "
+                            "FROM classifier_committee_fits WHERE committee_fit_id=?",
+                            (int(committee_fit_id),),
+                        ).fetchone()
+                        if (learned is None or int(learned["code_id"]) != int(code_id)
+                                or int(learned["committee_id"]) != int(source_id)
+                                or learned["aggregation"] != aggregation
+                                or json.loads(learned["member_fit_ids_json"]) != list(classifier_fit_ids)):
+                            raise ValueError("The retained committee fit changed or was removed.")
+                    else:
+                        members = connection.execute(
+                            "SELECT classifier_spec_id FROM classifier_committee_members "
+                            "WHERE committee_id=? ORDER BY member_order",
+                            (int(source_id),),
+                        )
+                        if (source["aggregation"] != aggregation
+                                or sorted(int(row[0]) for row in members) != sorted(fit_specs)):
+                            raise ValueError("The selected committee membership changed.")
             cursor = connection.execute(
                 """
                 INSERT INTO apply_runs(
