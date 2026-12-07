@@ -720,6 +720,9 @@ label { display: block; margin-bottom: 0.34rem; font-size: 0.82rem; font-weight:
 }
 .code-description-preview:empty { display: none; }
 .code-center-content-tabs { margin-top: 1rem; }
+/* Keep the judgment selector visually separated from the tabs and table. */
+label[for="code-center-judgment-filter"] { padding-top: 0.65rem; }
+#code-center-judgment-filter { margin-bottom: 0.65rem; }
 .apply-review-grid { --ag-cell-horizontal-padding: 8px; }
 
 /* Bulk actions occupy the full first row so dropdowns can remain readable. */

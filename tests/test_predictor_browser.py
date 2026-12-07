@@ -114,13 +114,23 @@ def test_predictor_browser(tmp_path):
                 assert page.evaluate("gecoWorking.busy"), "first terminal state must still be locally unobserved"
                 tune.check()
                 page.locator("#focus-train-committee").click()
-                page.wait_for_function("(id) => document.querySelector('#focus-committee-train-status')?.innerText.includes('Trained learned committee aggregation #') && !document.querySelector('#focus-committee-train-status').innerText.includes('#' + id + '.')", arg=first["committee_fit_id"])
+                page.wait_for_function(
+                    r"""(id) => {
+                        const text = document.querySelector('#focus-committee-train-status')?.innerText || '';
+                        const match = text.match(/^Committee members are current; learned aggregation #(\d+) is ready\.$/);
+                        return match !== null && Number(match[1]) !== id;
+                    }""",
+                    arg=first["committee_fit_id"],
+                )
                 tickets = page.evaluate("window.predictorTickets")
                 assert len(tickets) == 2 and tickets[0] != tickets[1]
                 assert app._geco_working.status(tickets[1])["state"] == "succeeded"
                 page.evaluate("window.releasePredictorPoll(); window.restorePredictorFetch()")
                 second = project.database.latest_classifier_committee_fit(committee_id=cid, code_id=code)
                 assert second["committee_fit_id"] != first["committee_fit_id"]
+                assert page.locator("#focus-committee-train-status").inner_text() == (
+                    f"Committee members are current; learned aggregation #{second['committee_fit_id']} is ready."
+                )
                 assert second["training_snapshot"]["aggregation_fit"]["selection"]["method"] == "oof_matrix_cv"
                 select("#focus-recommendation-source", "Selected committee")
                 page.locator("#focus-most-likely").click()

@@ -56,12 +56,13 @@ def _manage(
     task: dict | None = None, rows: list | None = None, selection: list | None = None,
     history: list | None = None, history_selection: list | None = None,
     repeat_ack: list | None = None, reviewer: str | None = None,
-    focal: int | None = None,
+    focal: int | None = None, auto_next: str = "off", workspace: str = "focus",
 ):
     return _invoke(
         callback, trigger, scale, session, *([0] * 11),
         rows or [], selection or [], task, reviewer, repeat_ack or [],
         history or [], history_selection or [], focal,
+        auto_next=auto_next, workspace=workspace,
     )
 
 
@@ -563,3 +564,43 @@ def test_develop_pair_help_describes_eig_and_random_fallback() -> None:
     assert "Unsure / Skip records a response" in content
     assert "manual" in content.lower()
     assert "Pairs are sampled randomly for now" not in content
+
+
+def test_scale_auto_next_reuses_next_pair_only_after_explicit_save(tmp_path: Path) -> None:
+    from geometric_coder.ui.app import create_app
+
+    project = _project(tmp_path)
+    scale = project.create_scale("Scale")
+    session = int(project.sessions()[0]["session_id"])
+    app = create_app(project)
+    manage = _callback(app, "manage_scale_comparison")
+    finish = _callback(app, "train_after_saved_scale_comparison")
+    advance = _callback(app, "auto_next_scale_pair")
+    task, _, _ = _manage(manage, "focus-construct-dropdown", scale=scale, session=session)
+    saved, message, _ = _manage(manage, "scale-judge-first", scale=scale, session=session, task=task)
+    assert finish(message, saved, scale, [], None)[1] is no_update
+    noop, _, _ = _manage(manage, "scale-judge-first", scale=scale, session=session, task=saved, auto_next="next")
+    assert noop is no_update
+    corrected, message, _ = _manage(
+        manage, "scale-judge-second", scale=scale, session=session, task=saved, auto_next="next",
+    )
+    assert corrected["auto_next_requested"] is True
+    assert "auto_next_requested" not in project.database.get_session(session)["state"]["scale_comparison_task"]
+    assert finish("Selection cleared.", corrected, scale, [], None)[1] is no_update
+    status, request, _ = finish(message, corrected, scale, [], None)
+    assert "manual" in status
+    assert advance(request, "off", scale, session, "focus", corrected)[0] is no_update
+    assert advance(request, "next", scale, session, "explore", corrected)[0] is no_update
+    history_before = project.scale_comparisons(scale)
+    assert len(history_before) == 2
+    assert corrected["supersedes_event_id"] == saved["event_id"]
+    assert len(project.scale_comparisons(scale, effective_only=True)) == 1
+    next_task, _, _ = advance(request, "next", scale, session, "focus", corrected)
+    assert next_task["status"] == "ready"
+    assert {next_task["first"], next_task["second"]} != {saved["first"], saved["second"]}
+    assert next_task["acquisition"]["strategy"] == "random"
+    assert project.scale_comparisons(scale) == history_before
+    assert len(project.scale_comparisons(scale, effective_only=True)) == 1
+    assert advance(request, "next", scale, session, "focus", corrected)[0] is no_update
+    assert project.scale_comparisons(scale) == history_before
+    assert project.database.get_session(session)["state"]["scale_comparison_task"] == next_task

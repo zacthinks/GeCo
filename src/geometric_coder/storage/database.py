@@ -4610,6 +4610,14 @@ class ProjectDatabase:
 
     def positive_observations_for_code(self, code_id: int) -> list[dict[str, Any]]:
         """Return all observations currently labeled positive for one code."""
+        return self.observations_for_code_judgment(code_id, "positive")
+
+    def observations_for_code_judgment(
+        self, code_id: int, value: str
+    ) -> list[dict[str, Any]]:
+        """Return observations with the requested effective human judgment."""
+        if value not in {"positive", "negative", "unsure"}:
+            raise ValueError("Unknown code judgment.")
         with self.connect() as connection:
             rows = connection.execute(
                 """
@@ -4622,12 +4630,12 @@ class ProjectDatabase:
                 JOIN observations o ON o.observation_id = ca.observation_id
                 LEFT JOIN units u ON u.observation_id = o.observation_id
                 LEFT JOIN teaching_examples te ON te.observation_id = o.observation_id
-                WHERE ca.code_id = ? AND ca.value = 'positive'
+                WHERE ca.code_id = ? AND ca.value = ?
                   AND (o.kind != 'teaching_example' OR te.status != 'deleted')
                 ORDER BY CASE o.kind WHEN 'atomic' THEN 0 WHEN 'span' THEN 1 ELSE 2 END,
                          COALESCE(u.row_position, o.observation_id), o.observation_id
                 """,
-                (code_id,),
+                (code_id, value),
             ).fetchall()
         return [_observation_row(row) for row in rows]
 

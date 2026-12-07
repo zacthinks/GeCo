@@ -246,6 +246,16 @@ def comparison_layout(
                 html.Button("Unsure / Skip", id="scale-judge-unsure", n_clicks=0,
                             className="judgment-button scale-judgment-button",
                             title="Record uncertainty, not equality", disabled=True),
+                html.Div([
+                    html.Label("Auto Next", htmlFor="scale-auto-next"),
+                    dcc.Dropdown(
+                        id="scale-auto-next", options=[
+                            {"label": "Off", "value": "off"},
+                            {"label": "Next pair", "value": "next"},
+                        ], value="off", clearable=False, searchable=False,
+                    ),
+                ], style={"marginTop": "12px"}),
+                html.Div(id="scale-auto-next-status", className="control-status", role="status"),
                 html.Div(id="scale-saved-indicator", className="scale-saved-indicator",
                          role="status"),
                 html.Div([
@@ -717,6 +727,8 @@ def register_comparison_callbacks(
 
     @app.callback(
         Output("scale-model-auto-status", "children"),
+        Output("scale-auto-next-request-store", "data"),
+        Output("scale-auto-next-status", "children"),
         Input("scale-action-status", "children"),
         State("scale-task-store", "data"),
         State("focus-construct-dropdown", "value"),
@@ -726,6 +738,64 @@ def register_comparison_callbacks(
         prevent_initial_call=True,
     )
     def train_after_saved_scale_comparison(
+        message: str | None, task: dict[str, Any] | None,
+        construct_id: int | None, auto_values: list[str] | None,
+        representation_id: int | None,
+        tune_values: list[str] | None = None,
+    ) -> tuple[Any, Any, Any]:
+        status = _train_after_saved_scale_comparison(
+            message, task, construct_id, auto_values, representation_id, tune_values,
+        )
+        if (
+            not status or not task or not task.get("auto_next_requested")
+            or task.get("status") != "saved"
+            or task.get("scale_id") != construct_id
+            or not str(message).startswith(f"Saved event {task.get('event_id')}:")
+        ):
+            return status, no_update, ""
+        # Publish an event-specific request only once the existing training path
+        # has returned. Navigation reads fresh browser context in its callback.
+        request = {key: task[key] for key in (
+            "session_id", "scale_id", "event_id", "submission_key",
+        )}
+        return status, request, ""
+
+    @app.callback(
+        Output("scale-task-store", "data", allow_duplicate=True),
+        Output("scale-repeat-ack", "value", allow_duplicate=True),
+        Output("scale-auto-next-status", "children", allow_duplicate=True),
+        Input("scale-auto-next-request-store", "data"),
+        State("scale-auto-next", "value"),
+        State("focus-construct-dropdown", "value"),
+        State("active-session-store", "data"),
+        State("workspace-tabs", "value"),
+        State("scale-task-store", "data"),
+        prevent_initial_call=True,
+    )
+    def auto_next_scale_pair(request, choice, construct_id, session_id, workspace, task):
+        if (
+            not request or choice != "next" or workspace != "focus"
+            or session_id is None or request.get("session_id") != session_id
+            or construct_id != request.get("scale_id")
+            or not task or task.get("status") != "saved"
+        ):
+            return no_update, no_update, no_update
+        # Manual Next pair, a correction, or another task may have superseded
+        # the saved task while the existing optional training was running.
+        stored = project.database.get_session(int(session_id))["state"].get("scale_comparison_task")
+        if not isinstance(stored, dict) or stored.get("status") != "saved":
+            return no_update, no_update, no_update
+        if any(task.get(key) != value or stored.get(key) != value
+               for key, value in request.items()):
+            return no_update, no_update, no_update
+        try:
+            next_task = _random_scale_task(project, int(construct_id), int(session_id), total_units)
+        except (KeyError, ValueError, RuntimeError) as error:
+            return no_update, no_update, f"Comparison saved; Auto Next unavailable: {error}"
+        project.patch_session_state(int(session_id), {"scale_comparison_task": next_task})
+        return next_task, [], ""
+
+    def _train_after_saved_scale_comparison(
         message: str | None, task: dict[str, Any] | None,
         construct_id: int | None, auto_values: list[str] | None,
         representation_id: int | None,
@@ -891,6 +961,8 @@ def register_comparison_callbacks(
         State("focal-unit-store", "data"),
         State("scale-prediction-selection", "data"),
         State("scale-prediction-page-state", "data"),
+        State("scale-auto-next", "value"),
+        State("workspace-tabs", "value"),
     )
     def manage_scale_comparison(
         construct_id: int | None, session_id: int | None,
@@ -902,6 +974,7 @@ def register_comparison_callbacks(
         repeat_ack: list[str] | None, history_rows: list[dict[str, Any]] | None,
         history_selection: list[int] | None, explore_focal: int | None,
         prediction_selection: Any = None, prediction_page: Any = None,
+        auto_next: str = "off", workspace: str | None = None,
     ) -> tuple[Any, Any, Any]:
         del (select_first, select_second, use_focal, prepare, repeat, clear,
              correct, judge_first, judge_parity, judge_second, judge_unsure)
@@ -922,7 +995,10 @@ def register_comparison_callbacks(
                     return current, str(error), []
                 project.patch_session_state(session_id, {"scale_comparison_task": current})
             return current, "", []
-        task = _restore_scale_task(project, scale_id, session_id, task_state)
+        task = dict(_restore_scale_task(project, scale_id, session_id, task_state))
+        # This is a browser-only signal from the preceding explicit save, not
+        # part of the persisted comparison or restored session state.
+        task.pop("auto_next_requested", None)
         if trigger == "scale-clear":
             task = _restore_scale_task(project, scale_id, session_id, None)
             project.patch_session_state(session_id, {"scale_comparison_task": task})
@@ -1087,6 +1163,8 @@ def register_comparison_callbacks(
                 )
                 task = {**task, "status": "saved", "event_id": event_id, "outcome": outcome}
                 project.patch_session_state(session_id, {"scale_comparison_task": task})
+                if auto_next == "next" and workspace == "focus":
+                    task = {**task, "auto_next_requested": True}
                 return task, f"Saved event {event_id}: {_OUTCOME_LABELS[outcome]}.", no_update
         except (KeyError, ValueError, TypeError) as error:
             return no_update, str(error), no_update

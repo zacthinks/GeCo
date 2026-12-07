@@ -405,13 +405,13 @@ def test_develop_auto_training_runs_only_after_saved_evidence(tmp_path, monkeypa
     monkeypatch.setattr(project, "train_scale", trained)
     task = {"status": "saved", "event_id": event, "scale_id": scale}
     saved = f"Saved event {event}: A is higher."
-    assert auto("New pair ready.", task, scale, ["auto"], rep) == ""
-    assert "manual" in auto(saved, task, scale, [], rep)
+    assert auto("New pair ready.", task, scale, ["auto"], rep)[0] == ""
+    assert "manual" in auto(saved, task, scale, [], rep)[0]
     assert calls == []
-    assert "fit 42" in auto(saved, task, scale, ["auto"], rep)
+    assert "fit 42" in auto(saved, task, scale, ["auto"], rep)[0]
     assert calls == [scale]
     assert auto(saved, {"status": "ready", "event_id": event, "scale_id": scale},
-                scale, ["auto"], rep) == ""
+                scale, ["auto"], rep)[0] == ""
     assert calls == [scale]
 
 

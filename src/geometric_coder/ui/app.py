@@ -420,11 +420,21 @@ def _selected_focus_construct_id(
     return value if value in by_id else None
 
 
-def _scale_develop_content(html: Any, scale: dict[str, Any]) -> Any:
+def _construct_definition_markdown(dcc: Any, description: str, fallback: str) -> Any:
+    """Render a construct definition as safe, literal Markdown."""
+    if not description or not description.strip():
+        return fallback
+    return dcc.Markdown(
+        description, dangerously_allow_html=False, link_target="_self",
+        className="memo-markdown",
+    )
+
+
+def _scale_develop_content(dcc: Any, html: Any, scale: dict[str, Any]) -> Any:
     """Show the Scale definition once, alongside the Construct selector."""
     return html.Div([
         html.Strong(scale["name"]),
-        html.Div(scale["description"] or "No description yet."),
+        _construct_definition_markdown(dcc, scale["description"], "No description yet."),
         html.Small(f"Definition version {scale['version_number']}"),
     ], className="code-definition")
 
@@ -697,11 +707,29 @@ def _matching_recommendation_fit_id(
         return None
 
 
+def _code_auto_next_options(source: str | None) -> list[dict[str, str]]:
+    choices = [
+        ("Off", "off"),
+        ("Most likely", "focus-most-likely"),
+        ("Least likely", "focus-least-likely"),
+        ("Most uncertain", "focus-most-uncertain"),
+    ]
+    if source == "committee":
+        choices.append(("Greatest disagreement", "focus-disagreement"))
+    choices.extend([("Review unsure", "focus-review-unsure"), ("Random", "focus-random")])
+    return [{"label": label, "value": value} for label, value in choices]
+
+
+def _code_auto_next_choice(source: str | None, choice: str | None) -> str:
+    return choice if choice in {option["value"] for option in _code_auto_next_options(source)} else "off"
+
+
 def _recommend_without_fitting(
     project: GeometricCoder, *,
     code_id: int, session_id: int, strategy: str,
     active_classifier_spec_id: int | None, committee_id: int | None,
     recommendation_source: str,
+    exclude_review_unit_id: int | None = None,
 ) -> dict[str, Any] | None:
     """UI navigation may read frozen scores but must never fit a model.
 
@@ -717,6 +745,8 @@ def _recommend_without_fitting(
         committee_id=committee_id,
         recommendation_source=str(recommendation_source),
         auto_retrain=False,
+        **({"exclude_review_unit_id": exclude_review_unit_id}
+           if exclude_review_unit_id is not None else {}),
     )
 
 
@@ -1163,11 +1193,13 @@ def create_app(
                 ),
                 dcc.Store(id="focus-recommendation-store", data={}),
                 dcc.Store(id="scale-task-store", data=None),
+                dcc.Store(id="scale-auto-next-request-store", data=None),
                 dcc.Store(id="focus-refresh-store", data=0),
                 dcc.Store(id="focus-model-refresh-store", data=0),
                 # A stored code/evidence event separates quick annotation writes
                 # from optional model fitting. It is never fired on navigation.
                 dcc.Store(id="focus-auto-training-request-store", data=None),
+                dcc.Store(id="focus-auto-next-request-store", data=None),
                 dcc.Store(id="classifier-spec-refresh-store", data=0),
                 dcc.Store(id="committee-refresh-store", data=0),
                 dcc.Store(id="prediction-geometry-refresh-store", data=None),
@@ -4803,7 +4835,7 @@ def create_app(
             no_update if refresh_only else None,
             {"display": "none"}, {},
             {"display": "none"}, {}, {"display": "none"},
-            _scale_develop_content(html, scale), {}, {},
+            _scale_develop_content(dcc, html, scale), {}, {},
         )
 
     @app.callback(
@@ -5373,6 +5405,7 @@ def create_app(
         Input("explore-annotation-refresh-store", "data"),
         Input("focus-refresh-store", "data"),
         Input("teaching-example-refresh-store", "data"),
+        Input("code-center-judgment-filter", "value"),
     )
     def load_code_center_units(
         code_id: int | None,
@@ -5381,6 +5414,7 @@ def create_app(
         explore_refresh: int | None,
         focus_refresh: int | None,
         teaching_refresh: int | None,
+        judgment: str = "positive",
     ) -> Any:
         del explore_refresh, focus_refresh, teaching_refresh
         if workspace != "codes" or content_tab != "list":
@@ -5394,8 +5428,20 @@ def create_app(
                 "key": _observation_display_key(project, observation),
                 "text": str(observation["text"]),
             }
-            for observation in project.positive_observations_for_code(int(code_id))
+            for observation in project.database.observations_for_code_judgment(
+                int(code_id), judgment if judgment in {"positive", "negative", "unsure"} else "positive",
+            )
         ]
+
+    @app.callback(
+        Output("code-center-units-table", "page_current"),
+        Output("code-center-units-table", "active_cell"),
+        Input("code-center-judgment-filter", "value"),
+        Input("code-center-selected-store", "data"),
+        prevent_initial_call=True,
+    )
+    def reset_code_center_list(_judgment, _code_id):
+        return 0, None
 
     @app.callback(
         Output("code-center-view", "options"), Output("code-center-view", "value"),
@@ -5801,7 +5847,7 @@ def create_app(
     def preview_code_center_unit(observation_id: int | None) -> Any:
         if observation_id is None:
             return html.P(
-                "Click a positive observation or a point to inspect it.",
+                "Click a judgment observation or a point to inspect it.",
                 className="memo-preview-empty",
             )
         observation = project.observation(int(observation_id))
@@ -7216,7 +7262,7 @@ def create_app(
             f"{counts['not_trained']} not trained"
         )
         detail = (
-            " · No separate committee training needed"
+            " · Fixed aggregation; Train refreshes member classifiers"
             if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS
             else " · Learned stacking"
         )
@@ -7347,9 +7393,7 @@ def create_app(
         del refresh
         if committee_id is None:
             return {"display": "none"}, True
-        committee = project.database.get_classifier_committee(int(committee_id))
-        trainable = str(committee["aggregation"]) in TRAINABLE_COMMITTEE_AGGREGATIONS
-        return ({} if trainable else {"display": "none"}), not trainable
+        return {}, False
 
     @working_callback(app,
         Output("focus-committee-train-status", "children"),
@@ -7375,14 +7419,21 @@ def create_app(
                 fit = project.train_classifier_committee(
                     code_id=int(code_id), committee_id=int(committee_id),
                     tune="tune" in set(tune_values or []),
+                    tune_members="tune" in set(tune_values or []),
+                    folds=_read_ui_settings(project.project_dir)["cv_folds"],
                     **progress_kwargs(operation),
                 )
-        except (KeyError, ValueError, WorkingBusy) as error:
+        except WorkingBusy as error:
             return str(error), int(refresh or 0)
-        return (
-            f"Trained learned committee aggregation #{int(fit['committee_fit_id'])}.",
-            int(refresh or 0) + 1,
+        except (KeyError, ValueError) as error:
+            # Earlier member fits can have committed before a later failure.
+            return str(error), int(refresh or 0) + 1
+        message = (
+            "Committee members are current. Fixed aggregation needs no separate fit."
+            if fit["committee_fit_id"] is None
+            else f"Committee members are current; learned aggregation #{int(fit['committee_fit_id'])} is ready."
         )
+        return message, int(refresh or 0) + 1
 
     @app.callback(
         Output("focus-disagreement", "style"),
@@ -7390,6 +7441,15 @@ def create_app(
     )
     def show_committee_disagreement(source: str | None) -> dict[str, str]:
         return {} if source == "committee" else {"display": "none"}
+
+    @app.callback(
+        Output("focus-auto-next", "options"),
+        Output("focus-auto-next", "value"),
+        Input("focus-recommendation-source", "value"),
+        State("focus-auto-next", "value"),
+    )
+    def update_code_auto_next_options(source, choice):
+        return _code_auto_next_options(source), _code_auto_next_choice(source, choice)
 
     focus_recommendation_inputs = [
         Input("focus-most-likely", "n_clicks"),
@@ -7429,13 +7489,14 @@ def create_app(
         committee_id: int | None,
         focal_unit_id: int | None,
         history: dict[str, Any] | None,
+        auto_strategy: str | None = None,
     ) -> tuple[Any, Any, str, dict[str, Any]]:
         del most_likely_clicks, least_likely_clicks, most_uncertain_clicks
         del disagreement_clicks, review_unsure_clicks, random_clicks
         if code_id is None:
             return no_update, no_update, "Create or select a code first.", {}
         source = str(recommendation_source or "classifier")
-        triggered = str(callback_context.triggered_id)
+        triggered = auto_strategy or str(callback_context.triggered_id)
         strategy_by_button = {
             "focus-most-likely": "likely_positive",
             "focus-least-likely": "likely_negative",
@@ -7467,12 +7528,16 @@ def create_app(
                 ),
                 committee_id=(int(committee_id) if committee_id is not None else None),
                 recommendation_source=source,
+                exclude_review_unit_id=(focal_unit_id if auto_strategy and strategy == "review_unsure" else None),
             )
         except (KeyError, ValueError) as error:
             return no_update, no_update, str(error), {}
         if result is None:
             if strategy == "review_unsure":
-                return no_update, no_update, "This code has no unsure units to revisit.", {}
+                return no_update, no_update, (
+                    "No other unsure units to revisit." if auto_strategy
+                    else "This code has no unsure units to revisit."
+                ), {}
             if strategy != "random" and _read_ui_settings(project.project_dir)["candidate_evaluation_budget"] > 0:
                 return (
                     no_update, no_update,
@@ -7481,6 +7546,9 @@ def create_app(
                     {},
                 )
             return no_update, no_update, "No unseen, unreviewed units remain in this session.", {}
+
+        if auto_strategy and int(result["unit_id"]) == focal_unit_id:
+            return no_update, no_update, "No different eligible unit was recommended.", no_update
 
         fit_ids = list(result.get("classifier_fit_ids", {}).values())
         classifier_fit_id = int(fit_ids[0]) if len(fit_ids) == 1 else None
@@ -7518,12 +7586,63 @@ def create_app(
         )
 
     @app.callback(
+        Output("focal-unit-store", "data", allow_duplicate=True),
+        Output("navigation-history-store", "data", allow_duplicate=True),
+        Output("focus-recommendation-status", "children", allow_duplicate=True),
+        Output("focus-recommendation-store", "data", allow_duplicate=True),
+        Input("focus-auto-next-request-store", "data"),
+        State("focus-auto-next", "value"),
+        State("focus-recommendation-source", "value"),
+        State("focus-code-dropdown", "value"),
+        State("active-session-store", "data"),
+        State("focus-active-classifier-dropdown", "value"),
+        State("focus-committee-dropdown", "value"),
+        State("focal-unit-store", "data"),
+        State("navigation-history-store", "data"),
+        State("workspace-tabs", "value"),
+        prevent_initial_call=True,
+    )
+    def auto_focus_recommend(
+        request, choice, source, code_id, session_id, classifier_id,
+        committee_id, focal_id, history, workspace,
+    ):
+        # Ignore a completed save if the researcher has since changed context,
+        # navigation strategy or recommendation source.
+        if (
+            not request or workspace != "focus"
+            or choice == "off" or _code_auto_next_choice(source, choice) != choice
+            or (choice, source, code_id, session_id, classifier_id, committee_id, focal_id)
+            != tuple(request.get(key) for key in (
+                "strategy", "source", "code_id", "session_id", "classifier_id",
+                "committee_id", "focal_id",
+            ))
+        ):
+            return no_update, no_update, no_update, no_update
+        try:
+            effective = project.current_annotation(
+                observation_id=int(request["observation_id"]), code_id=int(code_id),
+            )
+            if not effective or effective["annotation_event_id"] != request["event_id"]:
+                return no_update, no_update, no_update, no_update
+            result = focus_recommend(
+                0, 0, 0, 0, 0, 0, source, code_id, session_id,
+                classifier_id, committee_id, focal_id, history,
+                auto_strategy=choice,
+            )
+        except (KeyError, ValueError, RuntimeError) as error:
+            return no_update, no_update, f"Judgment saved; Auto Next unavailable: {error}", no_update
+        if result[0] is no_update:
+            return result[0], result[1], result[2], no_update
+        return result
+
+    @app.callback(
         Output("focus-auto-training-status", "children"),
         Output("focus-model-refresh-store", "data", allow_duplicate=True),
         Output("explore-code-status", "children", allow_duplicate=True),
         Output("code-center-assignment-status", "children", allow_duplicate=True),
         Output("teaching-example-status", "children", allow_duplicate=True),
         Output("apply-training-status", "children"),
+        Output("focus-auto-next-request-store", "data", allow_duplicate=True),
         Input("focus-auto-training-request-store", "data"),
         State("focus-model-refresh-store", "data"),
         prevent_initial_call=True,
@@ -7537,9 +7656,9 @@ def create_app(
     )
     def train_after_develop_judgment(
         request: dict[str, Any] | None, refresh: int | None
-    ) -> tuple[str, Any, Any, Any, Any, Any]:
+    ) -> tuple[str, Any, Any, Any, Any, Any, Any]:
         if not request:
-            return "", no_update, no_update, no_update, no_update, no_update
+            return "", no_update, no_update, no_update, no_update, no_update, no_update
 
         def fit(next_request: dict[str, Any]) -> dict[str, Any]:
             result = project.train_classifiers_after_evidence_change(
@@ -7558,9 +7677,10 @@ def create_app(
 
         completed = training_inbox.drain(fit)
         if not completed:
-            return no_update, no_update, no_update, no_update, no_update, no_update
+            return no_update, no_update, no_update, no_update, no_update, no_update, no_update
         messages: dict[str, str] = {}
         any_trained = False
+        auto_next = no_update
         for task, result, error in completed:
             origin = str(task.get("origin", "develop"))
             saved_label = (
@@ -7601,6 +7721,8 @@ def create_app(
                     "classes in their own geometry."
                 )
             messages[origin] = message
+            if task.get("auto_next") is not None:
+                auto_next = task["auto_next"]
         return (
             messages.get("develop", no_update),
             int(refresh or 0) + 1 if any_trained else no_update,
@@ -7608,6 +7730,7 @@ def create_app(
             messages.get("code_center", no_update),
             messages.get("teaching_example", no_update),
             messages.get("apply", no_update),
+            auto_next,
         )
 
     @app.callback(
@@ -7615,6 +7738,7 @@ def create_app(
         Output("focus-refresh-store", "data", allow_duplicate=True),
         Output("focus-prediction-map", "figure", allow_duplicate=True),
         Output("focus-auto-training-request-store", "data", allow_duplicate=True),
+        Output("focus-auto-next-request-store", "data", allow_duplicate=True),
         Input("focus-label-positive", "n_clicks"),
         Input("focus-label-negative", "n_clicks"),
         Input("focus-label-unsure", "n_clicks"),
@@ -7632,6 +7756,8 @@ def create_app(
         State("focus-recommendation-source", "value"),
         State("focus-active-classifier-dropdown", "value"),
         State("focus-committee-dropdown", "value"),
+        State("focus-auto-next", "value"),
+        State("workspace-tabs", "value"),
         prevent_initial_call=True,
     )
     def annotate_focus_unit(
@@ -7652,12 +7778,15 @@ def create_app(
         recommendation_source: str | None,
         active_classifier_spec_id: int | None,
         committee_id: int | None,
-    ) -> tuple[str, int, Any, Any]:
+        auto_next_choice: str | None = "off",
+        workspace: str | None = None,
+    ) -> tuple[str, int, Any, Any, Any]:
         del positive_clicks, negative_clicks, unsure_clicks
         if code_id is None or focal_unit_id is None:
             return (
                 "Select a code and focal unit before labeling.",
                 int(refresh or 0),
+                no_update,
                 no_update,
                 no_update,
             )
@@ -7673,7 +7802,7 @@ def create_app(
         )
         current = _current_annotation_value(project, observation_id, int(code_id))
         if current == value:
-            return "", int(refresh or 0), no_update, no_update
+            return "", int(refresh or 0), no_update, no_update, no_update
         classifier_fit_id = _matching_recommendation_fit_id(
             recommendation,
             unit_id=int(focal_unit_id),
@@ -7725,9 +7854,25 @@ def create_app(
             active_classifier_spec_id=active_classifier_spec_id,
             committee_id=committee_id,
         )
+        advance = no_update
+        if workspace == "focus" and _code_auto_next_choice(
+            recommendation_source, auto_next_choice,
+        ) != "off":
+            advance = {
+                "event_id": int(_event_id), "observation_id": int(observation_id),
+                "strategy": auto_next_choice,
+                "source": recommendation_source, "code_id": code_id,
+                "session_id": session_id, "classifier_id": active_classifier_spec_id,
+                "committee_id": committee_id, "focal_id": focal_unit_id,
+            }
+            if request is not None:
+                # The training inbox emits the advance only after this save's
+                # existing fit request completes (including failure or no-op).
+                request["auto_next"] = advance
+                advance = no_update
         return message, int(refresh or 0) + 1, patch, (
             training_inbox.enqueue(request) if request is not None else no_update
-        )
+        ), advance
 
     @app.callback(
         Output("focus-code-definition", "children"),
@@ -7760,7 +7905,9 @@ def create_app(
             if row["unit_id"] is not None
         )
         unreviewed = max(0, len(units) - atomic_reviewed)
-        description = code["description"] or "No description has been written yet."
+        description = _construct_definition_markdown(
+            dcc, code["description"], "No description has been written yet.",
+        )
         count_text = (
             f"Positive {counts['positive']:,} · Negative {counts['negative']:,} · "
             f"Unsure {counts['unsure']:,} · Unreviewed {unreviewed:,}"
@@ -8385,35 +8532,56 @@ def create_app(
         if code_id is None:
             return [], None
         status_rows = project.classifier_status(code_id=int(code_id))["classifiers"]
-        options = [
-            {
-                "label": (
-                    f"Classifier: {row['name']} · "
-                    f"{str(row['status']).replace('_', ' ')}"
-                ),
+        options = []
+        rows_by_id = {int(row["classifier_spec_id"]): row for row in status_rows}
+        for row in status_rows:
+            status = str(row["status"]).replace("_", " ")
+            fit_id = row["classifier_fit_id"]
+            if fit_id is not None:
+                fit = project.database.get_classifier_fit(int(fit_id))
+                if fit["score_kind"] != "probability":
+                    status += " · unavailable: probability output required"
+                elif project.database.has_missing_atomic_classifier_predictions(int(fit_id)):
+                    status += " · unavailable: missing scores"
+            options.append({
+                "label": f"Classifier: {row['name']} · {status}",
                 "value": f"classifier:{int(row['classifier_spec_id'])}",
-            }
-            for row in status_rows
-            if row["classifier_fit_id"] is not None
-        ]
+            })
         for committee in project.classifier_committees(int(code_id)):
             committee_status = project.classifier_committee_status(
                 code_id=int(code_id), committee_id=int(committee["committee_id"])
             )
-            # Project readiness distinguishes incompatible probability members
-            # from stale but usable retained learned fits.
-            status = committee_status["status"]
-            if status in {"current", "stale"}:
-                stale = status == "stale"
-                options.append(
-                    {
-                        "label": (
-                            f"Committee: {committee['name']}"
-                            + (" · stale" if stale else "")
-                        ),
-                        "value": f"committee:{int(committee['committee_id'])}",
-                    }
-                )
+            status = str(committee_status["status"]).replace("_", " ")
+            if committee["aggregation"] in TRAINABLE_COMMITTEE_AGGREGATIONS:
+                fit = committee_status["latest_fit"]
+                if fit is not None and committee_status["status"] == "not_trained":
+                    status += " · unavailable: incompatible retained fit"
+                elif fit is not None and project.database.has_missing_atomic_classifier_committee_predictions(
+                    int(fit["committee_fit_id"])
+                ):
+                    status += " · unavailable: missing scores"
+            else:
+                members = [rows_by_id[int(member["classifier_spec_id"])]
+                           for member in committee["members"]]
+                missing = [row["name"] for row in members if row["classifier_fit_id"] is None]
+                incompatible = committee_status["nonprobability_members"]
+                incomplete = [
+                    row["name"] for row in members
+                    if row["classifier_fit_id"] is not None
+                    and project.database.has_missing_atomic_classifier_predictions(
+                        int(row["classifier_fit_id"])
+                    )
+                ]
+                if missing:
+                    status += " · train: " + ", ".join(missing)
+                if incompatible:
+                    status += " · unavailable: probability output required for " + ", ".join(incompatible)
+                if incomplete:
+                    status += " · missing scores: " + ", ".join(incomplete)
+            options.append({
+                "label": f"Committee: {committee['name']} · {status}",
+                "value": f"committee:{int(committee['committee_id'])}",
+            })
         valid = {str(option["value"]) for option in options}
         value = (
             str(current_value)
@@ -10033,9 +10201,20 @@ def _code_center_layout(
                         id="code-center-view-tabs", value="list", className="code-center-content-tabs",
                         children=[
                             dcc.Tab(
-                                label="Positive units", value="list",
+                                label="Judgments", value="list",
                                 id="code-center-positive-tab",
-                                children=dash_table.DataTable(
+                                children=[
+                                    html.Label("Judgment", htmlFor="code-center-judgment-filter"),
+                                    dcc.Dropdown(
+                                        id="code-center-judgment-filter",
+                                        options=[
+                                            {"label": "Present", "value": "positive"},
+                                            {"label": "Absent", "value": "negative"},
+                                            {"label": "Unsure", "value": "unsure"},
+                                        ],
+                                        value="positive", clearable=False, searchable=False,
+                                    ),
+                                    dash_table.DataTable(
                                     id="code-center-units-table",
                                     columns=[
                                         {"name": "Type", "id": "kind"},
@@ -10045,7 +10224,8 @@ def _code_center_layout(
                                     data=[], page_size=25,
                                     style_cell={"whiteSpace": "normal", "height": "auto", "textAlign": "left"},
                                     style_table={"overflowX": "auto"},
-                                ),
+                                    ),
+                                ],
                             ),
                             dcc.Tab(
                                 label="Geometric view", value="geometry",
@@ -11150,7 +11330,7 @@ def _focus_layout(
     if initial_scale is None:
         scale_summary = ""
     else:
-        scale_summary = _scale_develop_content(html, initial_scale)
+        scale_summary = _scale_develop_content(dcc, html, initial_scale)
 
     classifier_specs = [
         row
@@ -11649,6 +11829,14 @@ def _focus_layout(
                                                         ],
                                                         className="focus-label-buttons",
                                                     ),
+                                                    html.Div([
+                                                        html.Label("Auto Next", htmlFor="focus-auto-next"),
+                                                        dcc.Dropdown(
+                                                            id="focus-auto-next",
+                                                            options=_code_auto_next_options("classifier"),
+                                                            value="off", clearable=False, searchable=False,
+                                                        ),
+                                                    ], style={"marginTop": "12px"}),
                                                     html.Div(
                                                         id="focus-current-label",
                                                         className="sr-only",
@@ -11845,10 +12033,10 @@ def _apply_layout(
                         options=[],
                         value=None,
                         clearable=False,
-                        placeholder="Train a classifier in Develop first",
+                        placeholder="Select a classifier or committee",
                     ),
                     html.Div(
-                        "Apply uses the newest explicitly trained fit. Stale fits remain usable and are identified in Develop.",
+                        "Apply never trains predictors. Stale retained probability fits can generate drafts, but may not reflect your latest judgments or configuration. Train in Develop to refresh unavailable or stale fits.",
                         className="focus-help",
                     ),
                     html.Div(
