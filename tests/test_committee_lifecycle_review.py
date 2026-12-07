@@ -173,7 +173,7 @@ def test_disagreement_same_members_changed_aggregation_is_stale(tmp_path, monkey
 
 @pytest.mark.parametrize("aggregation", LEARNED)
 @pytest.mark.parametrize("change", ["evidence", "configuration"])
-def test_explicit_committee_training_rejects_scientifically_stale_members(
+def test_explicit_committee_training_refreshes_scientifically_stale_members(
     tmp_path, monkeypatch, aggregation, change,
 ):
     project, code, specs, members, committee, observations = _trained_committee(
@@ -195,21 +195,21 @@ def test_explicit_committee_training_rejects_scientifically_stale_members(
         guard.setattr(project_module, "out_of_fold_probabilities", _forbid_training)
         guard.setattr(project_module, "fit_classifier", _forbid_training)
         guard.setattr(project, "train_classifier", _forbid_training)
-        for tune in (False, True):
-            with pytest.raises(ValueError, match="Refresh stale committee member"):
-                _train(project, code, committee, tune=tune)
+
         assert _latest(project, code, committee)["committee_fit_id"] == fit_id
         assert project.database.classifier_committee_predictions(fit_id) == before
         assert project.train_committee_after_evidence_change(
             code_id=code, committee_id=committee
         )["status"] == "awaiting_evidence"
 
-    refreshed = project.train_classifiers(code_id=code, classifier_spec_ids=specs)
     fit = _train(project, code, committee)
     assert fit["committee_fit_id"] != fit_id
     assert fit["member_fit_ids"] == [
-        refreshed[spec]["classifier_fit_id"] for spec in specs
+        project.database.latest_classifier_fit(code_id=code, classifier_spec_id=spec)["classifier_fit_id"]
+        for spec in specs
     ]
+    if change == "configuration":
+        assert fit["member_fit_ids"][1] == members[1]["classifier_fit_id"]
     assert project.classifier_committee_status(
         code_id=code, committee_id=committee
     )["status"] == "current"
@@ -517,3 +517,40 @@ def test_automatic_training_reports_incompatible_members_not_evidence_scarcity(
     assert "awaits sufficient shared evidence" not in message
     assert refresh == 11
     assert _latest(project, code, committee) is None
+
+
+@pytest.mark.parametrize("aggregation", ["mean", *LEARNED])
+def test_selected_committee_trains_mixed_members_and_reuses_current(tmp_path, monkeypatch, aggregation):
+    project, code, specs, members, committee, _ = _trained_committee(tmp_path, aggregation)
+    geometry = int(project.geometries(public_only=True)[0]["geometry_id"])
+    new = project.create_classifier_spec(
+        code_id=code, name="new forest", geometry_id=geometry,
+        algorithm="random_forest", hyperparameters={"n_estimators": 7},
+    )
+    unrelated = project.create_classifier_spec(code_id=code, name="unrelated", geometry_id=geometry)
+    spec = project.database.get_classifier_spec(specs[0])
+    project.update_classifier_spec(
+        specs[0], name=spec["name"],
+        hyperparameters={**spec["hyperparameters"], "regularization": 2.0},
+    )
+    project.update_classifier_committee(
+        committee, name="mixed", classifier_spec_ids=[*specs, new], aggregation=aggregation,
+    )
+    stages = []
+    fit = _train(project, code, committee, progress=stages.append)
+    assert fit["member_fit_ids"][0] != members[0]["classifier_fit_id"]
+    assert fit["member_fit_ids"][1] == members[1]["classifier_fit_id"]
+    assert fit["member_fit_ids"][2] == project.database.latest_classifier_fit(
+        code_id=code, classifier_spec_id=new
+    )["classifier_fit_id"]
+    assert project.database.latest_classifier_fit(code_id=code, classifier_spec_id=unrelated) is None
+    assert any("Member 1 of 2" in stage for stage in stages)
+    assert project.classifier_committee_status(code_id=code, committee_id=committee)["status"] == "current"
+    if aggregation == "mean":
+        assert fit["committee_fit_id"] is None
+        assert _latest(project, code, committee) is None
+    else:
+        assert fit["committee_fit_id"] is not None
+    monkeypatch.setattr(project, "train_classifier", _forbid_training)
+    monkeypatch.setattr(project_module, "out_of_fold_probabilities", _forbid_training)
+    assert _train(project, code, committee)["member_fit_ids"] == fit["member_fit_ids"]

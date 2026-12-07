@@ -7216,7 +7216,7 @@ def create_app(
             f"{counts['not_trained']} not trained"
         )
         detail = (
-            " · No separate committee training needed"
+            " · Fixed aggregation; Train refreshes member classifiers"
             if aggregation not in TRAINABLE_COMMITTEE_AGGREGATIONS
             else " · Learned stacking"
         )
@@ -7347,9 +7347,7 @@ def create_app(
         del refresh
         if committee_id is None:
             return {"display": "none"}, True
-        committee = project.database.get_classifier_committee(int(committee_id))
-        trainable = str(committee["aggregation"]) in TRAINABLE_COMMITTEE_AGGREGATIONS
-        return ({} if trainable else {"display": "none"}), not trainable
+        return {}, False
 
     @working_callback(app,
         Output("focus-committee-train-status", "children"),
@@ -7375,14 +7373,20 @@ def create_app(
                 fit = project.train_classifier_committee(
                     code_id=int(code_id), committee_id=int(committee_id),
                     tune="tune" in set(tune_values or []),
+                    folds=_read_ui_settings(project.project_dir)["cv_folds"],
                     **progress_kwargs(operation),
                 )
-        except (KeyError, ValueError, WorkingBusy) as error:
+        except WorkingBusy as error:
             return str(error), int(refresh or 0)
-        return (
-            f"Trained learned committee aggregation #{int(fit['committee_fit_id'])}.",
-            int(refresh or 0) + 1,
+        except (KeyError, ValueError) as error:
+            # Earlier member fits can have committed before a later failure.
+            return str(error), int(refresh or 0) + 1
+        message = (
+            "Committee members are current. Fixed aggregation needs no separate fit."
+            if fit["committee_fit_id"] is None
+            else f"Committee members are current; learned aggregation #{int(fit['committee_fit_id'])} is ready."
         )
+        return message, int(refresh or 0) + 1
 
     @app.callback(
         Output("focus-disagreement", "style"),
