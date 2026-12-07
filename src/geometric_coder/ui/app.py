@@ -729,6 +729,7 @@ def _recommend_without_fitting(
     code_id: int, session_id: int, strategy: str,
     active_classifier_spec_id: int | None, committee_id: int | None,
     recommendation_source: str,
+    exclude_review_unit_id: int | None = None,
 ) -> dict[str, Any] | None:
     """UI navigation may read frozen scores but must never fit a model.
 
@@ -744,6 +745,8 @@ def _recommend_without_fitting(
         committee_id=committee_id,
         recommendation_source=str(recommendation_source),
         auto_retrain=False,
+        **({"exclude_review_unit_id": exclude_review_unit_id}
+           if exclude_review_unit_id is not None else {}),
     )
 
 
@@ -7519,12 +7522,16 @@ def create_app(
                 ),
                 committee_id=(int(committee_id) if committee_id is not None else None),
                 recommendation_source=source,
+                exclude_review_unit_id=(focal_unit_id if auto_strategy and strategy == "review_unsure" else None),
             )
         except (KeyError, ValueError) as error:
             return no_update, no_update, str(error), {}
         if result is None:
             if strategy == "review_unsure":
-                return no_update, no_update, "This code has no unsure units to revisit.", {}
+                return no_update, no_update, (
+                    "No other unsure units to revisit." if auto_strategy
+                    else "This code has no unsure units to revisit."
+                ), {}
             if strategy != "random" and _read_ui_settings(project.project_dir)["candidate_evaluation_budget"] > 0:
                 return (
                     no_update, no_update,

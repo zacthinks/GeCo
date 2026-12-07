@@ -563,3 +563,30 @@ def test_develop_pair_help_describes_eig_and_random_fallback() -> None:
     assert "Unsure / Skip records a response" in content
     assert "manual" in content.lower()
     assert "Pairs are sampled randomly for now" not in content
+
+
+def test_scale_auto_next_reuses_next_pair_only_after_explicit_save(tmp_path: Path) -> None:
+    from geometric_coder.ui.app import create_app
+
+    project = _project(tmp_path)
+    scale = project.create_scale("Scale")
+    session = int(project.sessions()[0]["session_id"])
+    app = create_app(project)
+    manage = _callback(app, "manage_scale_comparison")
+    finish = _callback(app, "finish_saved_scale_comparison")
+    task, _, _ = _manage(manage, "focus-construct-dropdown", scale=scale, session=session)
+    saved, message, _ = _manage(manage, "scale-judge-first", scale=scale, session=session, task=task)
+    off = finish(message, saved, scale, [], None, [], "off", "focus", session)
+    assert off[1] is no_update
+    noop, _, _ = _manage(manage, "scale-judge-first", scale=scale, session=session, task=saved)
+    assert noop is no_update
+    assert finish("Selection cleared.", saved, scale, [], None, [], "next", "focus", session)[1] is no_update
+    assert finish(message, saved, scale, [], None, [], "next", "explore", session)[1] is no_update
+    advanced = finish(message, saved, scale, [], None, [], "next", "focus", session)
+    next_task = advanced[1]
+    assert next_task["status"] == "ready"
+    assert {next_task["first"], next_task["second"]} != {saved["first"], saved["second"]}
+    assert next_task["acquisition"]["strategy"] == "random"
+    assert len(project.scale_comparisons(scale)) == 1
+    assert finish(message, saved, scale, [], None, [], "next", "focus", session)[1] is no_update
+    assert project.database.get_session(session)["state"]["scale_comparison_task"] == next_task

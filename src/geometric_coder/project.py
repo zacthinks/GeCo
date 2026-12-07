@@ -4779,6 +4779,7 @@ class GeometricCoder:
         auto_retrain: bool = False,
         auto_train_all: bool = True,
         tune_hyperparameters: bool = False,
+        exclude_review_unit_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Generate one session-aware recommendation from explicit classifiers."""
         self.database.get_code(int(code_id))
@@ -5091,6 +5092,7 @@ class GeometricCoder:
                 int(row["unit_id"])
                 for row in annotations
                 if row["value"] == "unsure" and row["unit_id"] is not None
+                and int(row["unit_id"]) != exclude_review_unit_id
             ]
             if not unsure_ids:
                 return None

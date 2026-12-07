@@ -436,3 +436,128 @@ def test_center_judgment_filter_uses_effective_human_assignments(tmp_path: Path)
     assert load(*args, "negative") == []
     assert project.positive_observations_for_code(code) == project.database.observations_for_code_judgment(code, "positive")
     assert _component_with_id(app.layout, "code-center-judgment-filter").value == "positive"
+
+
+def test_code_auto_next_strategy_options_and_invalid_reset(tmp_path: Path) -> None:
+    pytest.importorskip("dash")
+    from geometric_coder.ui.app import create_app
+
+    app = create_app(_project(tmp_path))
+    update = _callback(app, "focus-auto-next.options")
+    classifier, off = update("classifier", None)
+    assert [row["label"] for row in classifier] == [
+        "Off", "Most likely", "Least likely", "Most uncertain", "Review unsure", "Random",
+    ]
+    assert off == "off"
+    committee, retained = update("committee", "focus-most-uncertain")
+    assert [row["label"] for row in committee] == [
+        "Off", "Most likely", "Least likely", "Most uncertain",
+        "Greatest disagreement", "Review unsure", "Random",
+    ]
+    assert retained == "focus-most-uncertain"
+    _, reset = update("classifier", "focus-disagreement")
+    assert reset == "off"
+    assert update("committee", reset)[1] == "off"
+    assert update("classifier", "focus-random")[1] == "focus-random"
+
+
+def test_code_auto_next_only_after_saved_judgment_and_training(tmp_path: Path, monkeypatch) -> None:
+    dash = pytest.importorskip("dash")
+    from dash._callback_context import context_value
+    from dash._utils import AttributeDict
+    from geometric_coder import CountGeometry
+    from geometric_coder.ui.app import create_app
+
+    project = GeometricCoder.create(
+        project_dir=tmp_path / "auto-code.geco",
+        data=pd.DataFrame({"key": list(range(6)), "text": [
+            "alpha clear", "beta clear", "gamma weak", "delta weak", "epsilon", "zeta",
+        ]}),
+        keys=["key"], text="text", metadata=[],
+        geometries={"lexical": CountGeometry(lemmatize=False, weighting="tfidf")},
+    )
+    code = project.create_code("Code")
+    session = int(project.sessions()[0]["session_id"])
+    classifier = int(project.classifier_specs(code_id=code)[0]["classifier_spec_id"])
+    units = [int(row["unit_id"]) for row in project.units()]
+    app = create_app(project)
+    callbacks = {inspect.unwrap(row["callback"]).__name__: inspect.unwrap(row["callback"])
+                 for row in app.callback_map.values() if "callback" in row}
+    save = callbacks["annotate_focus_unit"]
+    train = callbacks["train_after_develop_judgment"]
+    advance = callbacks["auto_focus_recommend"]
+    order = []
+    original_train = project.train_classifiers_after_evidence_change
+    original_recommend = project.focus_recommendation
+
+    def train_spy(**kwargs):
+        order.append("train")
+        return original_train(**kwargs)
+
+    def recommend_spy(**kwargs):
+        order.append("recommend")
+        assert kwargs["auto_retrain"] is False
+        return original_recommend(**kwargs)
+
+    monkeypatch.setattr(project, "train_classifiers_after_evidence_change", train_spy)
+    monkeypatch.setattr(project, "focus_recommendation", recommend_spy)
+
+    def judge(unit, choice, auto, button="focus-label-positive"):
+        token = context_value.set(AttributeDict(triggered_inputs=[
+            {"prop_id": f"{button}.n_clicks", "value": 1},
+        ]))
+        try:
+            return save(1, 0, 0, code, unit, session, {}, [unit], 0, None, None,
+                        auto, [], [], "classifier", classifier, None, choice, "focus")
+        finally:
+            context_value.reset(token)
+
+    off = judge(units[0], "off", [])
+    assert off[-1] is dash.no_update and off[3] is dash.no_update
+    noop = judge(units[0], "focus-random", ["auto"])
+    assert noop[-1] is dash.no_update and noop[3] is dash.no_update
+    assert not order
+    saved = judge(units[1], "focus-random", ["auto"], "focus-label-negative")
+    assert saved[-1] is dash.no_update and saved[3] is not dash.no_update
+    assert not order
+    completed = train(saved[3], 0)
+    assert order == ["train"]
+    request = completed[-1]
+    assert request["event_id"] is not None
+    changed = advance(request, "off", "classifier", code, session, classifier, None,
+                      units[1], {}, "focus")
+    assert all(item is dash.no_update for item in changed)
+    result = advance(request, "focus-random", "classifier", code, session, classifier, None,
+                     units[1], {}, "focus")
+    assert order == ["train", "recommend"]
+    assert result[0] not in units[:2]
+    assert result[3]["strategy"] == "random"
+    assert len(project.current_annotations(code)) == 2
+    saved = judge(result[0], "focus-random", [])
+    assert saved[3] is dash.no_update and saved[-1]["focal_id"] == result[0]
+
+    def fail(*args, **kwargs):
+        raise ValueError("simulated rejected save")
+    monkeypatch.setattr(project, "annotate_span", fail)
+    with pytest.raises(ValueError, match="simulated rejected save"):
+        judge(units[1], "focus-random", [], "focus-label-positive")
+    assert order == ["train", "recommend"]
+
+
+def test_auto_review_unsure_excludes_current_unit(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    code = project.create_code("Code")
+    session = int(project.sessions()[0]["session_id"])
+    units = project.units()
+    first, second = [int(row["unit_id"]) for row in units]
+    project.annotate(project.observation_id_for_unit(first), code, "unsure")
+    assert project.focus_recommendation(
+        code_id=code, session_id=session, strategy="review_unsure",
+        exclude_review_unit_id=first,
+    ) is None
+    project.annotate(project.observation_id_for_unit(second), code, "unsure")
+    result = project.focus_recommendation(
+        code_id=code, session_id=session, strategy="review_unsure",
+        exclude_review_unit_id=first,
+    )
+    assert result["unit_id"] == second
