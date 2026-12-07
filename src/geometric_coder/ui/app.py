@@ -175,17 +175,23 @@ def _semantic_load_row(entry: dict[str, Any], *, html):
     identity = _semantic_load_identity(entry)
     rerank = identity < 0
     created = _semantic_load_timestamp(entry)
-    metadata = [
-        html.Span("Reranking" if rerank else "Cosine similarity"),
-        html.Time(
-            created.strftime("%b %d, %Y %H:%M UTC") if created else "Unknown creation date",
-            dateTime=entry.get("created_at") or "",
-            title=entry.get("created_at") or "",
-        ),
-    ]
+    query = entry["query"]
+    # Native disclosure keeps the full string in the DOM, without involving
+    # Dash's Load/Delete pattern callbacks or changing a saved identity.
+    title = html.Span(query, className="semantic-load-query-title", title=query)
+    if len(query) > 75 or query.count("\n") >= 3:
+        title = html.Details(
+            html.Summary([
+                title,
+                html.Span("Show full query", className="semantic-load-expand-label"),
+                html.Span("Show less", className="semantic-load-collapse-label"),
+            ]),
+            className="semantic-load-query-details",
+        )
+    metadata = []
     if rerank:
         model = entry["model_id"]
-        metadata.extend([
+        metadata = [
             html.Span(
                 model.rsplit("/", 1)[-1], title=model,
                 className="semantic-load-model",
@@ -195,18 +201,72 @@ def _semantic_load_row(entry: dict[str, Any], *, html):
                 f"{entry['scored_count']:,}/{entry['unit_count']:,} evaluated",
                 className="semantic-load-coverage",
             ),
-        ])
+        ]
+    return html.Tr([
+        html.Td([
+            title,
+            html.Small(metadata, className="semantic-load-metadata") if metadata else None,
+        ], className="semantic-load-description"),
+        html.Td(html.Span(
+            "Reranking" if rerank else "Cosine similarity",
+            className="semantic-load-method-badge " + ("rerank" if rerank else "cosine"),
+        )),
+        html.Td(html.Time(
+            created.strftime("%b %d, %Y %H:%M UTC") if created else "Unknown creation date",
+            dateTime=entry.get("created_at") or "",
+            title=entry.get("created_at") or "",
+        ), className="semantic-load-date"),
+        html.Td(html.Div([
+            html.Button("Load", id={"type": "semantic-load-query", "index": identity}, n_clicks=0),
+            html.Button(
+                "Delete", id={"type": "semantic-delete-query", "index": identity},
+                n_clicks=0, className="danger-action", title="Delete saved query",
+            ),
+        ], className="semantic-load-actions")),
+    ], className="saved-filter-set-row semantic-load-row", key=str(identity))
+
+
+def _semantic_load_table(rows: list[dict[str, Any]], *, html):
+    return html.Table([
+        html.Thead(html.Tr([
+            html.Th("Query", scope="col"),
+            html.Th("Search method", scope="col"),
+            html.Th("Created (UTC)", scope="col"),
+            html.Th("Actions", scope="col"),
+        ])),
+        html.Tbody([_semantic_load_row(entry, html=html) for entry in rows]),
+    ], className="semantic-load-table", **{"aria-label": "Saved semantic searches"})
+
+
+def _semantic_expanded_modal(*, html, dcc):
     return html.Div([
         html.Div([
-            html.Span(entry["query"], className="semantic-load-query-title"),
-            html.Small(metadata, className="semantic-load-metadata"),
-        ], className="semantic-load-description"),
-        html.Button("Load", id={"type": "semantic-load-query", "index": identity}, n_clicks=0),
-        html.Button(
-            "Delete", id={"type": "semantic-delete-query", "index": identity},
-            n_clicks=0, className="danger-action", title="Delete saved query",
-        ),
-    ], className="saved-filter-set-row semantic-load-row", key=str(identity))
+            html.Div([
+                html.H2("Semantic search", id="semantic-expanded-title"),
+                html.Button(
+                    "×", id="semantic-expanded-close", n_clicks=0,
+                    className="modal-close-icon", title="Close",
+                    **{"aria-label": "Close expanded semantic search"},
+                ),
+            ], className="modal-header"),
+            html.Label("Query", htmlFor="semantic-expanded-query"),
+            dcc.Textarea(
+                id="semantic-expanded-query", value="",
+                placeholder="Describe what you want to find",
+            ),
+            html.Div([
+                dcc.Checklist(
+                    id="semantic-expanded-rerank-option", value=[], inline=True,
+                    options=[{"label": "Use reranking model", "value": "rerank"}],
+                ),
+                html.Button(
+                    "Search", id="semantic-expanded-search", n_clicks=0,
+                    className="primary-action",
+                ),
+            ], className="semantic-expanded-actions"),
+        ], className="modal-card semantic-expanded-card", role="dialog",
+            **{"aria-modal": "true", "aria-labelledby": "semantic-expanded-title"}),
+    ], id="semantic-expanded-modal", className="modal-overlay", style={"display": "none"})
 
 
 def _is_semantic_modal_click(
@@ -1381,6 +1441,7 @@ def create_app(
                             html.Div(id="semantic-load-status", role="status", className="control-status"),
                         ], className="modal-card semantic-load-card"),
                     ], id="semantic-load-modal", className="modal-overlay", style={"display": "none"}),
+                    _semantic_expanded_modal(html=html, dcc=dcc),
                     _rerank_modal(project, html=html, dcc=dcc),
                     dcc.ConfirmDialog(id="semantic-delete-confirm", message="Delete this saved semantic search?"),
                     dcc.Store(id="semantic-delete-pending", data=None),
@@ -2332,8 +2393,9 @@ def create_app(
         cache = project.saved_semantic_searches
         rows = cache.queries() + cache.rerank_results()
         selected = _semantic_load_rows(rows, search, method or "all", order or "newest")
-        children = [_semantic_load_row(entry, html=html) for entry in selected]
-        if not children:
+        if selected:
+            children = _semantic_load_table(selected, html=html)
+        else:
             message = "No saved semantic searches." if not rows else "No matching saved searches."
             children = [html.P(message, className="filter-empty-state")]
 
@@ -2417,6 +2479,56 @@ def create_app(
         # cascades through all per-geometry cached vectors.
         return ("" if query == active else no_update), int(revision or 0) + 1, None
 
+    # One synchronous clientside callback mirrors both editors. Keeping the
+    # circular value updates in this single callback avoids network roundtrips
+    # and cross-callback feedback loops. Search reads the initiating editor's
+    # own values, not a potentially delayed mirror.
+    app.clientside_callback(
+        """
+        function(compact, expanded, compactOption, expandedOption, opened, closed, searched, style) {
+            const no = window.dash_clientside.no_update;
+            const changed = new Set(window.dash_clientside.callback_context.triggered.map(t => t.prop_id));
+            const opening = changed.has("semantic-expand-open.n_clicks");
+            const closing = changed.has("semantic-expanded-close.n_clicks") ||
+                            changed.has("semantic-expanded-search.n_clicks");
+            const visible = style && style.display === "flex";
+            const compactChanged = changed.has("semantic-query.value");
+            const expandedChanged = changed.has("semantic-expanded-query.value");
+            const compactOptionChanged = changed.has("semantic-rerank-option.value");
+            const expandedOptionChanged = changed.has("semantic-expanded-rerank-option.value");
+
+            const useExpandedText = !opening && (closing ||
+                (expandedChanged && (!compactChanged || visible)));
+            const useExpandedOption = !opening && (closing ||
+                (expandedOptionChanged && (!compactOptionChanged || visible)));
+            const query = (useExpandedText ? expanded : compact) || "";
+            const rerank = (useExpandedOption ? expandedOption : compactOption) || [];
+            const equal = (a, b) => JSON.stringify(a || []) === JSON.stringify(b);
+            return [
+                compact === query ? no : query,
+                expanded === query ? no : query,
+                equal(compactOption, rerank) ? no : rerank,
+                equal(expandedOption, rerank) ? no : rerank,
+                closing ? {display: "none"} : opening ? {display: "flex"} : no
+            ];
+        }
+        """,
+        Output("semantic-query", "value", allow_duplicate=True),
+        Output("semantic-expanded-query", "value"),
+        Output("semantic-rerank-option", "value"),
+        Output("semantic-expanded-rerank-option", "value"),
+        Output("semantic-expanded-modal", "style"),
+        Input("semantic-query", "value"),
+        Input("semantic-expanded-query", "value"),
+        Input("semantic-rerank-option", "value"),
+        Input("semantic-expanded-rerank-option", "value"),
+        Input("semantic-expand-open", "n_clicks"),
+        Input("semantic-expanded-close", "n_clicks"),
+        Input("semantic-expanded-search", "n_clicks"),
+        State("semantic-expanded-modal", "style"),
+        prevent_initial_call=True,
+    )
+
     @app.callback(
         Output("semantic-active-query", "data", allow_duplicate=True),
         Output("topic-model-selector", "value", allow_duplicate=True),
@@ -2424,12 +2536,18 @@ def create_app(
         Output("rerank-submitted-query", "data"),
         Output("rerank-query-preview", "children"),
         Input("semantic-search-button", "n_clicks"),
-        Input("semantic-query", "n_submit"),
+        Input("semantic-expanded-search", "n_clicks"),
         State("semantic-query", "value"),
         State("semantic-rerank-option", "value"),
+        State("semantic-expanded-query", "value"),
+        State("semantic-expanded-rerank-option", "value"),
         prevent_initial_call=True,
     )
-    def submit_semantic_query(_clicks, _enters, query, rerank=None):
+    def submit_semantic_query(
+        _clicks, _expanded_clicks, query, rerank=None, expanded_query=None, expanded_rerank=None,
+    ):
+        if callback_context.triggered_id == "semantic-expanded-search":
+            query, rerank = expanded_query, expanded_rerank
         clean = str(query or "").strip()
         if "rerank" in (rerank or []) and clean:
             return no_update, no_update, {"display": "flex"}, clean, clean
@@ -9032,13 +9150,17 @@ def _explore_layout(
                                 [
                                     html.Div(
                                         [
-                                            dcc.Input(
-                                                id="semantic-query",
-                                                type="text",
-                                                debounce=False,
-                                                value="",
-                                                placeholder="Describe what you want to find",
-                                            ),
+                                            html.Div([
+                                                dcc.Textarea(
+                                                    id="semantic-query", value="", rows=1,
+                                                    placeholder="Describe what you want to find",
+                                                ),
+                                                html.Button(
+                                                    "⛶", id="semantic-expand-open", n_clicks=0,
+                                                    title="Expand semantic query editor",
+                                                    **{"aria-label": "Expand semantic query editor"},
+                                                ),
+                                            ], className="semantic-query-input-wrap"),
                                             html.Button("Search", id="semantic-search-button", n_clicks=0),
                                             html.Button("Load", id="semantic-load-open", n_clicks=0),
                                         ],
