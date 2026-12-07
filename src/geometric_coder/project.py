@@ -5709,12 +5709,17 @@ class GeometricCoder:
             )
         committee_fit_id: int | None = None
         if source_kind == "classifier":
+            spec = self.database.get_classifier_spec(int(source_id))
+            if int(spec["code_id"]) != int(code_id) or spec["status"] != "active":
+                raise ValueError("Select an active classifier belonging to this code.")
             result = self._latest_classifier_scores(
                 code_id=int(code_id), classifier_spec_id=int(source_id)
             )
             if result is None:
                 spec = self.database.get_classifier_spec(int(source_id))
                 raise ValueError(f"Train {spec['name']} before generating proposals.")
+            if result["fit"]["score_kind"] != "probability":
+                raise ValueError(f"Apply requires probability-output scores. Train {spec['name']} with probability output enabled.")
             results = {str(result["classifier_name"]): result}
             aggregation = "mean"
             probabilities = aggregate_probabilities(
@@ -5726,8 +5731,8 @@ class GeometricCoder:
             ]
         else:
             committee = self.database.get_classifier_committee(int(source_id))
-            if int(committee["code_id"]) != int(code_id):
-                raise ValueError("The selected committee belongs to another code.")
+            if int(committee["code_id"]) != int(code_id) or committee["status"] != "active":
+                raise ValueError("Select an active committee belonging to this code.")
             aggregation = str(committee["aggregation"])
             if aggregation in TRAINABLE_COMMITTEE_AGGREGATIONS:
                 learned = self._latest_trainable_committee_scores(

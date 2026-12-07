@@ -337,10 +337,14 @@ def test_probability_committee_rejects_margin_member_even_with_bounded_scores(
     with pytest.raises(ValueError, match="does not define probability"):
         exported.predict_proba([matrix])
     assert project.database.classifier_atomic_score_vectors([margin_id])[margin_id] == scores
+    before = project.apply_runs(code_id=code)
+    with pytest.raises(ValueError, match="probability-output"):
+        project.create_apply_run(code_id=code, source_kind="classifier", source_id=margin)
+    assert project.apply_runs(code_id=code) == before
 
 
 @pytest.mark.parametrize("aggregation", ["mean", *LEARNED])
-def test_committee_readiness_callbacks_explain_and_exclude_incompatible_members(
+def test_committee_readiness_callbacks_explain_and_include_incompatible_members(
     tmp_path, aggregation,
 ):
     import inspect
@@ -355,6 +359,12 @@ def test_committee_readiness_callbacks_explain_and_exclude_incompatible_members(
         algorithm="linear_svm", hyperparameters={"probability": False},
     )
     project.train_classifier(code_id=code, classifier_spec_id=margin)
+    untrained = project.create_classifier_spec(
+        code_id=code, name="untrained member", geometry_id=geometry,
+    )
+    missing_fixed = project.create_classifier_committee(
+        code_id=code, name="missing fixed", classifier_spec_ids=[untrained], aggregation="mean",
+    )
     valid_fixed = project.create_classifier_committee(
         code_id=code, name="valid fixed", classifier_spec_ids=specs, aggregation="mean",
     )
@@ -398,6 +408,14 @@ def test_committee_readiness_callbacks_explain_and_exclude_incompatible_members(
     options, selected = apply()
     assert value in options and selected == value
     assert fixed_value in options
+    assert "current" in options[fixed_value]
+    assert "not trained" in options[f"classifier:{untrained}"]
+    assert "untrained member" in options[f"committee:{missing_fixed}"]
+    assert apply(f"committee:{missing_fixed}")[1] == f"committee:{missing_fixed}"
+    before = project.apply_runs(code_id=code)
+    with pytest.raises(ValueError, match="untrained member"):
+        project.create_apply_run(code_id=code, source_kind="committee", source_id=missing_fixed)
+    assert project.apply_runs(code_id=code) == before
 
     # A committee whose current members include a margin-only fit cannot
     # train a probability aggregation or rank member disagreement.
@@ -415,8 +433,8 @@ def test_committee_readiness_callbacks_explain_and_exclude_incompatible_members(
     if frozen is None:
         assert badge == "Not trained"
         assert "status-not-trained" in css
-        assert value not in options
-        assert selected != value and selected in options
+        assert "unavailable" in options[value]
+        assert selected == value
     else:
         # A compatible frozen learned fit must remain selectable even
         # though the newly configured membership cannot train or disagree.
@@ -442,8 +460,8 @@ def test_committee_readiness_callbacks_explain_and_exclude_incompatible_members(
     detail, badge, css = status(code, invalid, 0, 0, 0, 0, 0, 0, "focus")
     assert badge == "Not trained" and "margin only" in detail
     options, selected = apply(invalid_value)
-    assert invalid_value not in options
-    assert selected != invalid_value and selected in options
+    assert "not trained" in options[invalid_value]
+    assert selected == invalid_value
 
 @pytest.mark.parametrize("aggregation", LEARNED)
 def test_automatic_training_reports_incompatible_members_not_evidence_scarcity(

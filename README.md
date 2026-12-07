@@ -54,7 +54,7 @@ Context readers support keyboard-accessible passage navigation: double-click the
 
 ### 3. Apply & Review — code broadly, review efficiently
 
-Once a code-specific classifier or committee is useful, use it to generate coding proposals for observations you have not yet reviewed. GeCo's **Apply & Review** workspace puts those proposals in a review table, where you can inspect suggested labels and probabilities, filter the results, accept or revise individual decisions, and take bulk actions when appropriate.
+Once a code-specific classifier or committee is useful, use it to generate coding proposals for observations you have not yet reviewed. The source selector lists every active predictor for the selected Code and identifies its readiness. Apply never trains a predictor: a usable stale retained probability fit can generate a draft with its original fit provenance; unavailable predictors must be trained or made probability-compatible in Develop. GeCo's **Apply & Review** workspace puts those proposals in a review table, where you can inspect suggested labels and probabilities, filter the results, accept or revise individual decisions, and take bulk actions when appropriate.
 
 The proposal table loads only a page at a time, with sorting and filters applied across the draft. You can apply bulk decisions to selected proposals **on the current page**, the entire current page, or the entire draft. Committing all reviewed proposals still covers the complete draft, not just the page being viewed.
 
