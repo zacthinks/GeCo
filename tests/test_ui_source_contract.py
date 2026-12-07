@@ -649,7 +649,25 @@ def test_semantic_query_cache_and_compact_modal_contract() -> None:
     assert 'cache.find(clean, int(geometry_id), expected_query_id=qid, expected_generation=generation)' in compact
     assert 'cache.store(clean, int(geometry_id), scores, expected_query_id=qid, expected_generation=generation)' in compact
     assert 'cache.cosine_identity(clean) != identity' in source
-    assert 'Input("semantic-query", "n_submit")' in source
+    # Both editors submit through the same callback; draft value changes do not.
+    submission = source.split("def submit_semantic_query(", 1)[0].rsplit(
+        "@app.callback(", 1
+    )[1]
+    assert submission.count('Input("semantic-search-button", "n_clicks")') == 1
+    assert submission.count('Input("semantic-expanded-search", "n_clicks")') == 1
+    assert submission.count("Input(") == 2
+    for editor in ("semantic-query", "semantic-expanded-query",
+                   "semantic-rerank-option", "semantic-expanded-rerank-option"):
+        assert f'State("{editor}", "value")' in submission
+    assert source.count("def submit_semantic_query(") == 1
+    key_handler = (Path(__file__).resolve().parents[1]
+                   / "src/geometric_coder/ui/assets/semantic-query.js").read_text(encoding="utf-8")
+    assert 'event.target?.id !== "semantic-query"' in key_handler
+    assert 'event.key !== "Enter"' in key_handler
+    assert "event.isComposing" in key_handler
+    assert "event.preventDefault()" in key_handler
+    assert "!event.repeat" in key_handler
+    assert 'document.getElementById("semantic-search-button")?.click()' in key_handler
     assert 'id="semantic-load-open"' in source
     assert 'id="semantic-load-modal"' in source
     assert 'id="semantic-active-query"' in source
@@ -682,7 +700,16 @@ def test_semantic_search_success_is_silent_and_controls_fit_one_row() -> None:
     assert "Loaded cached semantic similarity in" not in source
     assert 'status = ""' in source
     assert "grid-template-columns: minmax(0, 1fr) auto auto;" in css
-    assert ".semantic-query-row > #semantic-query" in css
+    assert 'className="semantic-query-input-wrap"' in source
+    assert 'id="semantic-query", value="", rows=1' in source
+    assert 'id="semantic-expand-open"' in source
+    editor_css = css.split(".semantic-query-input-wrap > #semantic-query {", 1)[1].split("}", 1)[0]
+    assert "width: 100%;" in editor_css
+    assert "height: 38px;" in editor_css
+    assert "min-height: 38px;" in editor_css
+    assert "max-height: 38px;" in editor_css
+    assert "resize: none;" in editor_css
+    assert "overflow: hidden;" in editor_css
     assert ".representation-detail-actions > button" in css
     assert 'className="danger-action", title="Delete saved query"' in source
 
