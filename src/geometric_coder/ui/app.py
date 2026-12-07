@@ -7373,6 +7373,7 @@ def create_app(
                 fit = project.train_classifier_committee(
                     code_id=int(code_id), committee_id=int(committee_id),
                     tune="tune" in set(tune_values or []),
+                    tune_members="tune" in set(tune_values or []),
                     folds=_read_ui_settings(project.project_dir)["cv_folds"],
                     **progress_kwargs(operation),
                 )

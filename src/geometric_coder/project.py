@@ -4141,14 +4141,17 @@ class GeometricCoder:
     def train_classifier_committee(
         self, *, code_id: int, committee_id: int, tune: bool = False,
         retune_current: bool = True,
+        tune_members: bool = False,
         folds: int = 5,
         progress: Any = None,
     ) -> dict[str, Any]:
         """Train selected members, then fit a learned aggregation if needed.
 
-        Ordinary training reuses current member fits. Explicit tuning may
-        retune them; post-save callers pass retune_current=False. Fixed
-        committees return member fit IDs without inventing an aggregator fit.
+        Ordinary training reuses current member fits. The existing tune
+        argument selects aggregation hyperparameters; tune_members explicitly
+        opts into member tuning as well. Post-save callers pass
+        retune_current=False. Fixed committees return member fit IDs without
+        inventing an aggregator fit.
         """
         committee = self.database.get_classifier_committee(int(committee_id))
         if int(committee["code_id"]) != int(code_id) or committee["status"] != "active":
@@ -4167,7 +4170,7 @@ class GeometricCoder:
                 raise ValueError(f"Committee member {name} must be active and belong to this code.")
             if spec["algorithm"] in {"linear_svm", "rbf_svm"} and not spec["hyperparameters"].get("probability", True):
                 raise ValueError(f"Committee member {name} requires probability-output configuration.")
-            if state["scientifically_stale"] or (tune and retune_current):
+            if state["scientifically_stale"] or (tune_members and retune_current):
                 labeled = self._geometry_training_labels(
                     int(code_id), annotations, int(spec["geometry_id"])
                 )
@@ -4177,7 +4180,7 @@ class GeometricCoder:
         member_fits: list[dict[str, Any]] = []
         pending = list(dict.fromkeys(
             int(state["spec"]["classifier_spec_id"]) for state in states
-            if state["scientifically_stale"] or (tune and retune_current)
+            if state["scientifically_stale"] or (tune_members and retune_current)
         ))
         for index, spec_id in enumerate(pending, 1):
             name = self.database.get_classifier_spec(spec_id)["name"]
@@ -4188,7 +4191,7 @@ class GeometricCoder:
             try:
                 self.train_classifier(
                     code_id=int(code_id), classifier_spec_id=spec_id,
-                    tune=tune, retune_current=bool(tune and retune_current),
+                    tune=tune_members, retune_current=bool(tune_members and retune_current),
                     folds=folds,
                     **({"progress": report_member} if progress is not None else {}),
                 )
