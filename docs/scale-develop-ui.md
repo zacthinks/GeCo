@@ -32,7 +32,9 @@ Open the localhost URL printed by `geco launch`, then select **Develop**.
 3. Check that the default comparison interface presents observations A and B
    around four centrally positioned judgments. Use A higher, parity, B
    higher, and unsure/skip; verify saved history. **Next pair** must advance
-   without creating a judgment.
+   without creating a judgment. Optionally select **Auto Next → Next pair**
+   below the judgment buttons to advance after a saved comparison and any
+   enabled automatic training. Off keeps the pair visible for correction.
 4. Select an analytic geometry and **Train** after enough directional evidence.
    In **Scale prediction positions**: x-axis is signed, centered model
    position; y-axis is posterior positional standard deviation where available.

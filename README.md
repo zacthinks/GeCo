@@ -30,6 +30,8 @@ As you discover patterns and exceptions, develop candidate codes, assign judgmen
 
 ### 2. Develop — teach models what your codes mean
 
+The optional **Auto Next** dropdown beneath the judgment buttons defaults to Off. For Codes choose an existing recommendation strategy (Greatest disagreement is available only with Selected committee); for Scales choose Next pair. A successful saved judgment advances after any existing automatic training finishes. Changing the dropdown itself does not navigate or fit models. Manual navigation remains available.
+
 Code and Scale definitions in Develop display Markdown, including headings, lists, emphasis and links, without executing raw HTML. In the Constructs Center, the Judgments list can show current human Present (default), Absent or Unsure observations; the Geometric view retains its positive-observation emphasis.
 
 Develop your codes by combining human coding decisions with **active learning**. For each code, GeCo can train classifiers in different geometries—for example, a lexical representation based on word use and a semantic representation based on meaning. These are computational ways of recognizing the code, learned from examples you have judged yourself.

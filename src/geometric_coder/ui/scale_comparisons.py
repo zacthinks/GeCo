@@ -246,6 +246,16 @@ def comparison_layout(
                 html.Button("Unsure / Skip", id="scale-judge-unsure", n_clicks=0,
                             className="judgment-button scale-judgment-button",
                             title="Record uncertainty, not equality", disabled=True),
+                html.Div([
+                    html.Label("Auto Next", htmlFor="scale-auto-next"),
+                    dcc.Dropdown(
+                        id="scale-auto-next", options=[
+                            {"label": "Off", "value": "off"},
+                            {"label": "Next pair", "value": "next"},
+                        ], value="off", clearable=False, searchable=False,
+                    ),
+                ], style={"marginTop": "12px"}),
+                html.Div(id="scale-auto-next-status", className="control-status", role="status"),
                 html.Div(id="scale-saved-indicator", className="scale-saved-indicator",
                          role="status"),
                 html.Div([
@@ -717,14 +727,50 @@ def register_comparison_callbacks(
 
     @app.callback(
         Output("scale-model-auto-status", "children"),
+        Output("scale-task-store", "data", allow_duplicate=True),
+        Output("scale-repeat-ack", "value", allow_duplicate=True),
+        Output("scale-auto-next-status", "children"),
         Input("scale-action-status", "children"),
         State("scale-task-store", "data"),
         State("focus-construct-dropdown", "value"),
         State("scale-auto-train", "value"),
         State("scale-model-geometry", "value"),
         State("scale-tune-hyperparameters", "value"),
+        State("scale-auto-next", "value"),
+        State("workspace-tabs", "value"),
+        State("active-session-store", "data"),
         prevent_initial_call=True,
     )
+    def finish_saved_scale_comparison(
+        message: str | None, task: dict[str, Any] | None,
+        construct_id: int | None, auto_values: list[str] | None,
+        representation_id: int | None,
+        tune_values: list[str] | None = None,
+        auto_next: str = "off", workspace: str | None = None,
+        session_id: int | None = None,
+    ) -> tuple[Any, Any, Any, Any]:
+        status = train_after_saved_scale_comparison(
+            message, task, construct_id, auto_values, representation_id, tune_values,
+        )
+        if (
+            not status or auto_next != "next" or workspace != "focus"
+            or session_id is None or not task or task.get("status") != "saved"
+            or task.get("session_id") != session_id or task.get("scale_id") != construct_id
+            or not str(message).startswith(f"Saved event {task.get('event_id')}:")
+        ):
+            return status, no_update, no_update, ""
+        # Manual Next pair, a correction, or another task may have superseded
+        # the saved task while the existing optional training was running.
+        stored = project.database.get_session(int(session_id))["state"].get("scale_comparison_task")
+        if stored != task:
+            return status, no_update, no_update, ""
+        try:
+            next_task = _random_scale_task(project, int(construct_id), int(session_id), total_units)
+        except (KeyError, ValueError, RuntimeError) as error:
+            return status, no_update, no_update, f"Comparison saved; Auto Next unavailable: {error}"
+        project.patch_session_state(int(session_id), {"scale_comparison_task": next_task})
+        return status, next_task, [], ""
+
     def train_after_saved_scale_comparison(
         message: str | None, task: dict[str, Any] | None,
         construct_id: int | None, auto_values: list[str] | None,
