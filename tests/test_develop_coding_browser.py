@@ -47,7 +47,9 @@ def test_develop_coding_browser(tmp_path):
 
                 def select(identifier, label):
                     page.locator(identifier).click()
-                    page.get_by_text(label, exact=True).and_(page.locator(":not(button)")).last.click()
+                    # Other mounted workspaces contain identical, hidden labels.
+                    option = page.get_by_text(label, exact=True).and_(page.locator(":visible:not(button)"))
+                    option.last.click()
 
                 def shown(identifier, label):
                     page.wait_for_function(
@@ -103,9 +105,11 @@ def test_develop_coding_browser(tmp_path):
                 page.locator("#code-center-table tr").filter(has_text="Browser Code").locator('input[type="radio"]').check()
                 shown("#code-center-judgment-filter", "Present")
                 select("#code-center-judgment-filter", "Absent")
+                shown("#code-center-judgment-filter", "Absent")
                 page.wait_for_function("() => document.querySelector('#code-center-units-table')?.innerText.includes('observation')")
                 select("#code-center-judgment-filter", "Unsure")
-                page.wait_for_function("() => !document.querySelector('#code-center-units-table')?.innerText.includes('observation')")
+                shown("#code-center-judgment-filter", "Unsure")
+                page.wait_for_function("() => { const table = document.querySelector('#code-center-units-table'); return table && !table.innerText.includes('observation'); }")
 
                 page.get_by_text("Develop", exact=True).first.click()
                 select("#focus-construct-dropdown", "Browser Scale · Scale")
