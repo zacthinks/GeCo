@@ -178,16 +178,14 @@ def _semantic_load_row(entry: dict[str, Any], *, html):
     query = entry["query"]
     # Native disclosure keeps the full string in the DOM, without involving
     # Dash's Load/Delete pattern callbacks or changing a saved identity.
-    title = html.Span(query, className="semantic-load-query-title", title=query)
-    if len(query) > 75 or query.count("\n") >= 3:
-        title = html.Details(
-            html.Summary([
-                title,
-                html.Span("Show full query", className="semantic-load-expand-label"),
-                html.Span("Show less", className="semantic-load-collapse-label"),
-            ]),
-            className="semantic-load-query-details",
-        )
+    title = html.Details(
+        html.Summary([
+            html.Span(query, className="semantic-load-query-title", title=query),
+            html.Span("Show full query", className="semantic-load-expand-label"),
+            html.Span("Show less", className="semantic-load-collapse-label"),
+        ]),
+        className="semantic-load-query-details",
+    )
     metadata = []
     if rerank:
         model = entry["model_id"]
@@ -2504,6 +2502,17 @@ def create_app(
             const query = (useExpandedText ? expanded : compact) || "";
             const rerank = (useExpandedOption ? expandedOption : compactOption) || [];
             const equal = (a, b) => JSON.stringify(a || []) === JSON.stringify(b);
+            // Wait for Dash to reveal the modal before moving keyboard focus.
+            if (opening && !closing) {
+                requestAnimationFrame(() => requestAnimationFrame(() => {
+                    const modal = document.getElementById("semantic-expanded-modal");
+                    if (modal?.style.display === "flex") {
+                        document.getElementById("semantic-expanded-query")?.focus();
+                    }
+                }));
+            } else if (changed.has("semantic-expanded-close.n_clicks")) {
+                requestAnimationFrame(() => document.getElementById("semantic-expand-open")?.focus());
+            }
             return [
                 compact === query ? no : query,
                 expanded === query ? no : query,

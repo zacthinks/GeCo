@@ -630,7 +630,9 @@ label { display: block; margin-bottom: 0.34rem; font-size: 0.82rem; font-weight:
   font-size: 0.74rem;
 }
 .semantic-load-query-details:not([open]) .semantic-load-collapse-label,
-.semantic-load-query-details[open] .semantic-load-expand-label { display: none; }
+.semantic-load-query-details[open] .semantic-load-expand-label,
+.semantic-load-query-details[data-query-fits="true"]:not([open]) .semantic-load-expand-label { display: none; }
+.semantic-load-query-details[data-query-fits="true"]:not([open]) > summary { cursor: text; }
 .semantic-load-metadata {
   display: flex;
   flex-wrap: wrap;
