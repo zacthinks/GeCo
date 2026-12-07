@@ -6,7 +6,23 @@ Notable user-facing changes to GeCo are recorded here. GeCo follows pre-1.0 vers
 
 No changes recorded after this release candidate.
 
-## [0.17.0] - Unreleased (preparing)
+## [0.17.1] - Unreleased (preparing)
+
+### Added
+
+- Develop renders Code and Scale definitions as safe Markdown and offers optional Auto Next after a saved judgment. Code strategies follow the selected recommendation source; Scale supports Next pair. Off is the default, and manual navigation remains available.
+- Construct Center offers Present, Absent and Unsure judgment filtering, defaulting to Present.
+
+### Fixed
+
+- Apply & Review lists active classifiers and committees with readiness information, retains selections, permits compatible retained stale fits, and rejects unavailable or incompatible predictions without implicit training.
+- Explicit selected-committee training refreshes stale or untrained members, reuses current members during ordinary training, and fits learned aggregations as needed. Fixed aggregations require no separate fit; existing aggregation-only API tuning remains compatible.
+
+### Compatibility
+
+- No project schema or dependency changes. Existing evidence and retained-fit provenance are preserved; no automatic training merely from navigation or Apply.
+
+## [0.17.0] - 2026-12-07
 
 ### Added
 
