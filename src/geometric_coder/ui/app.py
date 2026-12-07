@@ -5383,6 +5383,7 @@ def create_app(
         Input("explore-annotation-refresh-store", "data"),
         Input("focus-refresh-store", "data"),
         Input("teaching-example-refresh-store", "data"),
+        Input("code-center-judgment-filter", "value"),
     )
     def load_code_center_units(
         code_id: int | None,
@@ -5391,6 +5392,7 @@ def create_app(
         explore_refresh: int | None,
         focus_refresh: int | None,
         teaching_refresh: int | None,
+        judgment: str = "positive",
     ) -> Any:
         del explore_refresh, focus_refresh, teaching_refresh
         if workspace != "codes" or content_tab != "list":
@@ -5404,8 +5406,20 @@ def create_app(
                 "key": _observation_display_key(project, observation),
                 "text": str(observation["text"]),
             }
-            for observation in project.positive_observations_for_code(int(code_id))
+            for observation in project.database.observations_for_code_judgment(
+                int(code_id), judgment if judgment in {"positive", "negative", "unsure"} else "positive",
+            )
         ]
+
+    @app.callback(
+        Output("code-center-units-table", "page_current"),
+        Output("code-center-units-table", "active_cell"),
+        Input("code-center-judgment-filter", "value"),
+        Input("code-center-selected-store", "data"),
+        prevent_initial_call=True,
+    )
+    def reset_code_center_list(_judgment, _code_id):
+        return 0, None
 
     @app.callback(
         Output("code-center-view", "options"), Output("code-center-view", "value"),
@@ -5811,7 +5825,7 @@ def create_app(
     def preview_code_center_unit(observation_id: int | None) -> Any:
         if observation_id is None:
             return html.P(
-                "Click a positive observation or a point to inspect it.",
+                "Click a judgment observation or a point to inspect it.",
                 className="memo-preview-empty",
             )
         observation = project.observation(int(observation_id))
@@ -10045,9 +10059,20 @@ def _code_center_layout(
                         id="code-center-view-tabs", value="list", className="code-center-content-tabs",
                         children=[
                             dcc.Tab(
-                                label="Positive units", value="list",
+                                label="Judgments", value="list",
                                 id="code-center-positive-tab",
-                                children=dash_table.DataTable(
+                                children=[
+                                    html.Label("Judgment", htmlFor="code-center-judgment-filter"),
+                                    dcc.Dropdown(
+                                        id="code-center-judgment-filter",
+                                        options=[
+                                            {"label": "Present", "value": "positive"},
+                                            {"label": "Absent", "value": "negative"},
+                                            {"label": "Unsure", "value": "unsure"},
+                                        ],
+                                        value="positive", clearable=False, searchable=False,
+                                    ),
+                                    dash_table.DataTable(
                                     id="code-center-units-table",
                                     columns=[
                                         {"name": "Type", "id": "kind"},
@@ -10057,7 +10082,8 @@ def _code_center_layout(
                                     data=[], page_size=25,
                                     style_cell={"whiteSpace": "normal", "height": "auto", "textAlign": "left"},
                                     style_table={"overflowX": "auto"},
-                                ),
+                                    ),
+                                ],
                             ),
                             dcc.Tab(
                                 label="Geometric view", value="geometry",

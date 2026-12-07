@@ -411,3 +411,28 @@ def test_develop_definitions_use_safe_markdown(tmp_path: Path) -> None:
     assert route(blank_scale)[6].children[1] == "No description yet."
     assert project.construct(code)["description"] == body
     assert project.construct(scale)["description"] == body
+
+
+def test_center_judgment_filter_uses_effective_human_assignments(tmp_path: Path) -> None:
+    pytest.importorskip("dash")
+    from geometric_coder.ui.app import create_app
+
+    project = _project(tmp_path)
+    code = project.create_code("Code")
+    other = project.create_code("Other")
+    first, second = [int(row["observation_id"]) for row in project.database.list_observations()]
+    project.annotate(first, code, "positive")
+    project.annotate(first, code, "negative")
+    project.annotate(second, code, "unsure")
+    project.annotate(second, other, "positive")
+    app = create_app(project)
+    load = _callback(app, "code-center-units-table.data")
+    args = (code, "codes", "list", 0, 0, 0)
+    assert load(*args) == []
+    assert [r["observation_id"] for r in load(*args, "negative")] == [first]
+    assert [r["observation_id"] for r in load(*args, "unsure")] == [second]
+    project.annotate(first, code, "positive")
+    assert [r["observation_id"] for r in load(*args, "positive")] == [first]
+    assert load(*args, "negative") == []
+    assert project.positive_observations_for_code(code) == project.database.observations_for_code_judgment(code, "positive")
+    assert _component_with_id(app.layout, "code-center-judgment-filter").value == "positive"
